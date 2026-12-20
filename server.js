@@ -328,20 +328,20 @@ var HLS_CACHE_ROOT = path2.resolve(".cache", "hls");
 var META_CACHE_DIR = path2.resolve(".cache", "metadata");
 var HLS_SEGMENT_DURATION = 3;
 var LOOKAHEAD_SECONDS = 360;
-var RESUME_THRESHOLD_SECONDS = 270;
+var RESUME_THRESHOLD_SECONDS = 240;
 var MAX_ACTIVE_SESSIONS = 4;
 var IDLE_KILL_MS = 10 * 60 * 1e3;
 var SESSION_RETENTION_MS = 2 * 60 * 60 * 1e3;
 var MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 var FIRST_SEGMENT_TIMEOUT_MS = 3e4;
 var SEGMENT_WAIT_TIMEOUT_MS = 25e3;
+var MAX_CONSECUTIVE_BATCH_FAILURES = 3;
 var sessions = /* @__PURE__ */ new Map();
 try {
   if (fs2.existsSync(HLS_CACHE_ROOT)) {
     for (const entry of fs2.readdirSync(HLS_CACHE_ROOT)) {
-      const fullPath = path2.join(HLS_CACHE_ROOT, entry);
       try {
-        fs2.rmSync(fullPath, { recursive: true, force: true });
+        fs2.rmSync(path2.join(HLS_CACHE_ROOT, entry), { recursive: true, force: true });
       } catch {
       }
     }
@@ -395,7 +395,7 @@ function readCachedMetadata(fileId, audioIndex) {
 }
 async function probeCodecQuick(fileId, audioIndex, token) {
   const existing = readCachedMetadata(fileId, audioIndex);
-  if (existing.audioCodec) return existing;
+  if (existing.audioCodec && existing.duration > 0) return existing;
   return new Promise((resolve) => {
     const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
     const headersParam = `Authorization: Bearer ${token}\r
@@ -422,9 +422,9 @@ async function probeCodecQuick(fileId, audioIndex, token) {
         const audioStreams = streams.filter((s) => s.codec_type === "audio");
         const audioStream = audioStreams[audioIndex];
         resolve({
-          audioCodec: audioStream?.codec_name || null,
-          audioChannels: typeof audioStream?.channels === "number" ? audioStream.channels : null,
-          videoCodec: videoStream?.codec_name || null,
+          audioCodec: audioStream?.codec_name || existing.audioCodec,
+          audioChannels: typeof audioStream?.channels === "number" ? audioStream.channels : existing.audioChannels,
+          videoCodec: videoStream?.codec_name || existing.videoCodec,
           duration: parseDurationValue(data.format?.duration) || existing.duration
         });
       } catch {
@@ -446,93 +446,122 @@ function getAudioArgs(codec, channels) {
   }
   return ["-c:a", "aac", "-b:a", bitrate];
 }
-function parseEventPlaylist(playlistPath) {
-  if (!fs2.existsSync(playlistPath)) {
-    return { raw: "", segmentCount: 0, cachedDuration: 0, hasEndList: false, hasInit: false };
+function parseBatchPlaylist(batch) {
+  if (!fs2.existsSync(batch.playlistPath)) {
+    return { hasEndList: false };
   }
   try {
-    const raw = fs2.readFileSync(playlistPath, "utf8");
-    let segmentCount = 0;
-    let cachedDuration = 0;
-    const extInfRegex = /#EXTINF:([0-9.]+)/g;
-    let match;
-    while ((match = extInfRegex.exec(raw)) !== null) {
-      segmentCount++;
-      cachedDuration += parseFloat(match[1]) || 0;
+    const raw = fs2.readFileSync(batch.playlistPath, "utf8");
+    const segments = [];
+    let duration = 0;
+    const lines = raw.split(/\r?\n/);
+    let pendingDur = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("#EXTINF:")) {
+        const val = parseFloat(trimmed.slice(8));
+        pendingDur = isNaN(val) ? HLS_SEGMENT_DURATION : val;
+      } else if (/^seg_\d{5,}\.m4s$/.test(trimmed)) {
+        const segDur = pendingDur !== null ? pendingDur : HLS_SEGMENT_DURATION;
+        if (fs2.existsSync(path2.join(batch.dir, trimmed))) {
+          segments.push({ duration: segDur, filename: trimmed });
+          duration += segDur;
+        }
+        pendingDur = null;
+      }
     }
-    return {
-      raw,
-      segmentCount,
-      cachedDuration,
-      hasEndList: raw.includes("#EXT-X-ENDLIST"),
-      hasInit: raw.includes("init.mp4")
-    };
+    batch.segments = segments;
+    batch.duration = duration;
+    batch.hasInit = raw.includes("init.mp4") && fs2.existsSync(path2.join(batch.dir, "init.mp4"));
+    return { hasEndList: raw.includes("#EXT-X-ENDLIST") };
   } catch {
-    return { raw: "", segmentCount: 0, cachedDuration: 0, hasEndList: false, hasInit: false };
+    return { hasEndList: false };
   }
 }
-function rewritePlaylist(raw, sessionId) {
-  const encodedSession = encodeURIComponent(sessionId);
-  return raw.replace(
-    /URI="init\.mp4"/g,
-    `URI="/api/hls/segment?session=${encodedSession}&file=init.mp4"`
-  ).replace(
-    /^(seg_\d{5,}\.m4s)\s*$/gm,
-    `/api/hls/segment?session=${encodedSession}&file=$1`
-  );
+function refreshSessionProgress(session) {
+  let totalSegs = 0;
+  let totalDur = 0;
+  for (const batch of session.batches) {
+    if (!batch.isFinished || batch.segments.length === 0) {
+      parseBatchPlaylist(batch);
+    }
+    totalSegs += batch.segments.length;
+    totalDur += batch.duration;
+  }
+  session.segmentCount = totalSegs;
+  session.cachedDuration = totalDur;
 }
-function updateSessionProgress(session) {
-  const info = parseEventPlaylist(session.playlistPath);
-  session.segmentCount = info.segmentCount;
-  session.cachedDuration = info.cachedDuration;
-  if (info.hasEndList) {
-    session.isComplete = true;
+function buildMasterPlaylist(session) {
+  refreshSessionProgress(session);
+  const encodedSession = encodeURIComponent(session.id);
+  let maxTargetDur = HLS_SEGMENT_DURATION;
+  for (const batch of session.batches) {
+    for (const seg of batch.segments) {
+      if (seg.duration > maxTargetDur) maxTargetDur = seg.duration;
+    }
   }
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    `#EXT-X-TARGETDURATION:${Math.max(1, Math.ceil(maxTargetDur))}`,
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:EVENT",
+    "#EXT-X-INDEPENDENT-SEGMENTS"
+  ];
+  let emittedAnyBatch = false;
+  for (const batch of session.batches) {
+    if (!batch.hasInit || batch.segments.length === 0) continue;
+    if (emittedAnyBatch) {
+      lines.push("#EXT-X-DISCONTINUITY");
+    }
+    lines.push(
+      `#EXT-X-MAP:URI="/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=init.mp4"`
+    );
+    for (const seg of batch.segments) {
+      lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
+      lines.push(
+        `/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=${seg.filename}`
+      );
+    }
+    emittedAnyBatch = true;
+  }
+  if (session.isComplete) {
+    lines.push("#EXT-X-ENDLIST");
+  }
+  return lines.join("\n") + "\n";
 }
-function signalProcess(session, signal) {
-  if (!session.process || session.process.exitCode !== null || session.process.killed) {
-    return;
+function getActiveBatch(session) {
+  for (let i = session.batches.length - 1; i >= 0; i--) {
+    const b = session.batches[i];
+    if (b.process && b.process.exitCode === null && !b.isFinished) {
+      return b;
+    }
   }
-  if (process.platform === "win32" && (signal === "SIGSTOP" || signal === "SIGCONT")) {
-    return;
-  }
-  try {
-    session.process.kill(signal);
-  } catch {
-  }
+  return null;
 }
-function evaluateThrottle(session) {
-  if (!session.process || session.isComplete || session.isKilled || session.process.exitCode !== null) {
-    return;
+function stopBatchProcess(batch, forWindowCap) {
+  batch.stoppedForWindow = forWindowCap;
+  batch.isKilled = !forWindowCap;
+  batch.isFinished = true;
+  if (batch.process && batch.process.exitCode === null) {
+    try {
+      batch.process.kill("SIGKILL");
+    } catch {
+    }
   }
-  if (process.platform === "win32") return;
-  updateSessionProgress(session);
-  const hasRecentHeartbeat = Date.now() - session.lastHeartbeatAt < 15e3;
-  const playheadRelative = hasRecentHeartbeat ? Math.max(0, session.clientTime - session.startTime) : session.highestRequestedSeg * HLS_SEGMENT_DURATION;
-  const aheadSeconds = session.cachedDuration - playheadRelative;
-  if (!session.isThrottled && aheadSeconds >= LOOKAHEAD_SECONDS) {
-    session.isThrottled = true;
-    signalProcess(session, "SIGSTOP");
-  } else if (session.isThrottled && aheadSeconds <= RESUME_THRESHOLD_SECONDS) {
-    session.isThrottled = false;
-    signalProcess(session, "SIGCONT");
-  }
+  batch.process = null;
 }
-function killSessionProcess(session) {
-  if (session.throttleTimer) {
-    clearInterval(session.throttleTimer);
-    session.throttleTimer = null;
+function killSessionProcesses(session) {
+  if (session.monitorTimer) {
+    clearInterval(session.monitorTimer);
+    session.monitorTimer = null;
   }
-  if (session.isKilled) return;
   session.isKilled = true;
-  if (session.process && session.process.exitCode === null) {
-    if (session.isThrottled) {
-      session.isThrottled = false;
-      signalProcess(session, "SIGCONT");
+  for (const batch of session.batches) {
+    if (batch.process && batch.process.exitCode === null) {
+      stopBatchProcess(batch, false);
     }
-    signalProcess(session, "SIGKILL");
   }
-  session.process = null;
 }
 function removeSessionDir(session) {
   try {
@@ -543,73 +572,43 @@ function removeSessionDir(session) {
   }
 }
 function destroySession(session) {
-  killSessionProcess(session);
+  killSessionProcesses(session);
   removeSessionDir(session);
   sessions.delete(session.id);
 }
-function computeDirSize(dirPath) {
-  let total = 0;
-  try {
-    if (!fs2.existsSync(dirPath)) return 0;
-    for (const file of fs2.readdirSync(dirPath)) {
-      try {
-        const st = fs2.statSync(path2.join(dirPath, file));
-        if (st.isFile()) total += st.size;
-      } catch {
-      }
-    }
-  } catch {
+function getPlayheadRelative(session) {
+  const hasRecentHeartbeat = Date.now() - session.lastHeartbeatAt < 2e4;
+  if (hasRecentHeartbeat) {
+    return Math.max(0, session.clientTime - session.startTime);
   }
-  return total;
+  return session.highestRequestedSeg * HLS_SEGMENT_DURATION;
 }
-function enforceCacheLimits() {
-  const now = Date.now();
-  const list = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
-  for (const s of list) {
-    const idleMs = now - s.lastAccess;
-    if (idleMs > IDLE_KILL_MS && s.process && s.process.exitCode === null) {
-      killSessionProcess(s);
-    }
-    if (idleMs > SESSION_RETENTION_MS) {
-      destroySession(s);
-    }
+function spawnBatch(session, requestedStart) {
+  const batchIndex = session.nextBatchIndex++;
+  const dir = path2.join(session.dir, `b${batchIndex}`);
+  if (!fs2.existsSync(dir)) {
+    fs2.mkdirSync(dir, { recursive: true });
   }
-  const remaining = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
-  let totalBytes = 0;
-  for (const s of remaining) {
-    s.totalBytes = computeDirSize(s.dir);
-    totalBytes += s.totalBytes;
-  }
-  for (const s of remaining) {
-    if (totalBytes <= MAX_CACHE_BYTES) break;
-    if (remaining.length <= 1) break;
-    if (now - s.lastAccess < 3e4) continue;
-    totalBytes -= s.totalBytes;
-    destroySession(s);
-  }
-}
-var reaperTimer = setInterval(enforceCacheLimits, 6e4);
-if (typeof reaperTimer.unref === "function") {
-  reaperTimer.unref();
-}
-function cleanupAllSessions() {
-  for (const session of Array.from(sessions.values())) {
-    killSessionProcess(session);
-  }
-}
-process.on("exit", cleanupAllSessions);
-process.on("SIGINT", () => {
-  cleanupAllSessions();
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  cleanupAllSessions();
-  process.exit(0);
-});
-function spawnFfmpegWorker(session, req) {
-  if (!fs2.existsSync(session.dir)) {
-    fs2.mkdirSync(session.dir, { recursive: true });
-  }
+  const batch = {
+    index: batchIndex,
+    dir,
+    playlistPath: path2.join(dir, "stream.m3u8"),
+    requestedStart,
+    segments: [],
+    duration: 0,
+    hasInit: false,
+    process: null,
+    isFinished: false,
+    stoppedForWindow: false,
+    isKilled: false,
+    hasRetriedAuth: false,
+    stderrTail: "",
+    exitCode: null,
+    startedAt: Date.now()
+  };
+  session.batches.push(batch);
+  session.isPausedAtWindowCap = false;
+  session.error = null;
   const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(session.fileId)}?alt=media`;
   const headersParam = `Authorization: Bearer ${session.token}\r
 `;
@@ -618,6 +617,7 @@ function spawnFfmpegWorker(session, req) {
   if (session.hasVideoHevc) {
     videoTagArgs.push("-tag:v", "hvc1");
   }
+  const effectiveSeek = batchIndex === 0 ? requestedStart : requestedStart + 0.05;
   const ffmpegArgs = [
     "-loglevel",
     "warning",
@@ -629,6 +629,8 @@ function spawnFfmpegWorker(session, req) {
     "1",
     "-reconnect_delay_max",
     "2",
+    "-rw_timeout",
+    "15000000",
     "-multiple_requests",
     "1",
     "-tcp_nodelay",
@@ -641,7 +643,7 @@ function spawnFfmpegWorker(session, req) {
     "10000000",
     "-noaccurate_seek",
     "-ss",
-    session.startTime.toString(),
+    effectiveSeek.toFixed(3),
     "-headers",
     headersParam,
     "-i",
@@ -673,79 +675,195 @@ function spawnFfmpegWorker(session, req) {
     "-hls_flags",
     "independent_segments+temp_file",
     "-hls_segment_filename",
-    path2.join(session.dir, "seg_%05d.m4s"),
-    session.playlistPath
+    path2.join(dir, "seg_%05d.m4s"),
+    batch.playlistPath
   ];
-  session.isKilled = false;
-  session.isThrottled = false;
-  session.isComplete = false;
-  session.error = null;
-  session.stderrTail = "";
   const proc = spawn("ffmpeg", ffmpegArgs);
-  session.process = proc;
-  if (session.throttleTimer) {
-    clearInterval(session.throttleTimer);
-  }
-  session.throttleTimer = setInterval(() => {
-    evaluateThrottle(session);
-  }, 1e3);
-  if (typeof session.throttleTimer.unref === "function") {
-    session.throttleTimer.unref();
-  }
+  batch.process = proc;
   proc.stderr?.on("data", (chunk) => {
     const text = chunk.toString();
-    session.stderrTail = (session.stderrTail + text).slice(-2e3);
+    batch.stderrTail = (batch.stderrTail + text).slice(-2e3);
     if (!text.includes("Discarding stream metadata") && !text.includes("clamping to max")) {
       const trimmed = text.trim();
       if (trimmed) {
-        console.warn(`[Nebula HLS ${session.id}]`, trimmed);
+        console.warn(`[Nebula HLS ${session.id}/b${batchIndex}]`, trimmed);
       }
     }
-    evaluateThrottle(session);
   });
   proc.on("error", (err) => {
-    console.error(`[Nebula HLS ${session.id}] Spawn error:`, err);
-    session.error = `FFmpeg error: ${err.message}`;
+    console.error(`[Nebula HLS ${session.id}/b${batchIndex}] Spawn error:`, err);
+    if (session.segmentCount === 0) {
+      session.error = `FFmpeg error: ${err.message}`;
+    }
   });
   proc.on("close", async (code) => {
-    if (session.throttleTimer) {
-      clearInterval(session.throttleTimer);
-      session.throttleTimer = null;
-    }
-    if (session.process === proc) {
-      session.process = null;
-    }
-    updateSessionProgress(session);
-    if (session.isKilled) {
+    batch.exitCode = code;
+    batch.process = null;
+    batch.isFinished = true;
+    parseBatchPlaylist(batch);
+    refreshSessionProgress(session);
+    if (batch.stoppedForWindow || batch.isKilled || session.isKilled) {
       return;
     }
-    const looksLike401 = /401|Unauthorized|Server returned 401/i.test(session.stderrTail);
-    if (looksLike401 && session.segmentCount === 0 && !session.hasRetriedAuth && req) {
-      session.hasRetriedAuth = true;
+    const looksLike401 = /401|Unauthorized|Server returned 401/i.test(batch.stderrTail);
+    if (looksLike401 && batch.segments.length === 0 && !batch.hasRetriedAuth && session.lastReq) {
+      batch.hasRetriedAuth = true;
       try {
-        const freshToken = await handleGoogleDrive401(req);
+        const freshToken = await handleGoogleDrive401(session.lastReq);
         if (freshToken && !session.isKilled) {
           session.token = freshToken;
-          console.log(`[Nebula HLS ${session.id}] Refreshed Google token after 401, retrying worker`);
-          spawnFfmpegWorker(session, req);
+          session.batches = session.batches.filter((b) => b !== batch);
+          try {
+            fs2.rmSync(batch.dir, { recursive: true, force: true });
+          } catch {
+          }
+          console.log(`[Nebula HLS ${session.id}] Refreshed Google token after 401, retrying batch`);
+          spawnBatch(session, requestedStart);
           return;
         }
       } catch {
       }
     }
-    if (code === 0) {
+    const absCachedEnd = session.startTime + session.cachedDuration;
+    const reachedRealEnd = session.expectedDuration > 0 ? absCachedEnd >= session.expectedDuration - 10 : code === 0 && batch.segments.length > 0;
+    if (reachedRealEnd) {
       session.isComplete = true;
-    } else if (session.segmentCount === 0 && !session.error) {
-      session.error = session.stderrTail.trim() || `FFmpeg exited with code ${code}`;
+      session.isPausedAtWindowCap = false;
+      session.consecutiveFailures = 0;
+      return;
     }
+    if (batch.segments.length === 0) {
+      session.consecutiveFailures++;
+      session.nextRetryAt = Date.now() + 2e3 * session.consecutiveFailures;
+      session.batches = session.batches.filter((b) => b !== batch);
+      try {
+        fs2.rmSync(batch.dir, { recursive: true, force: true });
+      } catch {
+      }
+      if (session.segmentCount === 0 || session.consecutiveFailures >= MAX_CONSECUTIVE_BATCH_FAILURES) {
+        session.error = batch.stderrTail.trim() || `FFmpeg exited with code ${code}`;
+      }
+      return;
+    }
+    session.consecutiveFailures = 0;
+    session.nextRetryAt = Date.now() + 500;
+    evaluateWindow(session);
   });
 }
+function evaluateWindow(session) {
+  if (session.isComplete || session.isKilled) return;
+  refreshSessionProgress(session);
+  if (session.expectedDuration > 0 && session.startTime + session.cachedDuration >= session.expectedDuration - 10) {
+    const active2 = getActiveBatch(session);
+    if (active2) stopBatchProcess(active2, true);
+    session.isComplete = true;
+    session.isPausedAtWindowCap = false;
+    return;
+  }
+  const playheadRel = getPlayheadRelative(session);
+  const aheadSeconds = session.cachedDuration - playheadRel;
+  const active = getActiveBatch(session);
+  if (active && aheadSeconds >= LOOKAHEAD_SECONDS) {
+    parseBatchPlaylist(active);
+    refreshSessionProgress(session);
+    if (session.cachedDuration - playheadRel >= LOOKAHEAD_SECONDS) {
+      stopBatchProcess(active, true);
+      session.isPausedAtWindowCap = true;
+    }
+    return;
+  }
+  if (!active && aheadSeconds <= RESUME_THRESHOLD_SECONDS) {
+    if (session.consecutiveFailures >= MAX_CONSECUTIVE_BATCH_FAILURES) return;
+    if (Date.now() < session.nextRetryAt) return;
+    if (Date.now() - session.lastAccess > IDLE_KILL_MS) return;
+    const nextStart = session.startTime + session.cachedDuration;
+    if (session.expectedDuration > 0 && nextStart >= session.expectedDuration - 3) {
+      session.isComplete = true;
+      return;
+    }
+    spawnBatch(session, nextStart);
+  }
+}
+function startSessionMonitor(session) {
+  if (session.monitorTimer) clearInterval(session.monitorTimer);
+  session.monitorTimer = setInterval(() => {
+    evaluateWindow(session);
+  }, 1e3);
+  if (typeof session.monitorTimer.unref === "function") {
+    session.monitorTimer.unref();
+  }
+}
+function computeDirSize(dirPath) {
+  let total = 0;
+  try {
+    if (!fs2.existsSync(dirPath)) return 0;
+    for (const entry of fs2.readdirSync(dirPath)) {
+      const full = path2.join(dirPath, entry);
+      try {
+        const st = fs2.statSync(full);
+        if (st.isDirectory()) total += computeDirSize(full);
+        else if (st.isFile()) total += st.size;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return total;
+}
+function enforceCacheLimits() {
+  const now = Date.now();
+  const list = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
+  for (const s of list) {
+    const idleMs = now - s.lastAccess;
+    if (idleMs > IDLE_KILL_MS) {
+      for (const b of s.batches) {
+        if (b.process && b.process.exitCode === null) {
+          stopBatchProcess(b, false);
+        }
+      }
+    }
+    if (idleMs > SESSION_RETENTION_MS) {
+      destroySession(s);
+    }
+  }
+  const remaining = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
+  let totalBytes = 0;
+  for (const s of remaining) {
+    s.totalBytes = computeDirSize(s.dir);
+    totalBytes += s.totalBytes;
+  }
+  for (const s of remaining) {
+    if (totalBytes <= MAX_CACHE_BYTES) break;
+    if (remaining.length <= 1) break;
+    if (now - s.lastAccess < 3e4) continue;
+    totalBytes -= s.totalBytes;
+    destroySession(s);
+  }
+}
+var reaperTimer = setInterval(enforceCacheLimits, 6e4);
+if (typeof reaperTimer.unref === "function") {
+  reaperTimer.unref();
+}
+function cleanupAllSessions() {
+  for (const session of Array.from(sessions.values())) {
+    killSessionProcesses(session);
+  }
+}
+process.on("exit", cleanupAllSessions);
+process.on("SIGINT", () => {
+  cleanupAllSessions();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  cleanupAllSessions();
+  process.exit(0);
+});
 function findReusableSession(fileId, audioIndex, startTime) {
   for (const s of sessions.values()) {
-    if (s.fileId !== fileId || s.audioIndex !== audioIndex || s.isKilled || s.error) {
+    if (s.fileId !== fileId || s.audioIndex !== audioIndex || s.isKilled) {
       continue;
     }
-    updateSessionProgress(s);
+    refreshSessionProgress(s);
     if (Math.abs(s.startTime - startTime) <= 2) {
       return s;
     }
@@ -780,9 +898,9 @@ function waitForFirstSegment(session, timeoutMs, res) {
         resolve(false);
         return;
       }
-      updateSessionProgress(session);
-      const initFile = path2.join(session.dir, "init.mp4");
-      if (session.segmentCount >= 1 && fs2.existsSync(initFile)) {
+      refreshSessionProgress(session);
+      const firstBatch = session.batches[0];
+      if (firstBatch && firstBatch.hasInit && firstBatch.segments.length >= 1) {
         res.off?.("close", onClose);
         resolve(true);
         return;
@@ -802,7 +920,7 @@ function waitForFirstSegment(session, timeoutMs, res) {
     check();
   });
 }
-function waitForFile(filePath, session, timeoutMs, res) {
+function waitForFile(filePath, batch, session, timeoutMs, res) {
   return new Promise((resolve) => {
     const started = Date.now();
     let aborted = false;
@@ -823,7 +941,7 @@ function waitForFile(filePath, session, timeoutMs, res) {
         resolve(true);
         return;
       }
-      if (session.isComplete || session.isKilled || !session.process) {
+      if (session.isKilled || !batch || batch.isFinished || !batch.process) {
         res.off?.("close", onClose);
         resolve(fs2.existsSync(filePath));
         return;
@@ -876,12 +994,14 @@ async function handleHlsRoutes(req, res) {
       if (candidate.fileId === fileId && candidate.audioIndex === audioIndex && !candidate.isKilled) {
         session = candidate;
         session.token = token;
+        session.lastReq = req;
       }
     }
     if (!session) {
       session = findReusableSession(fileId, audioIndex, startTime);
       if (session) {
         session.token = token;
+        session.lastReq = req;
       }
     }
     if (!session) {
@@ -895,17 +1015,17 @@ async function handleHlsRoutes(req, res) {
         fileId,
         audioIndex,
         startTime,
+        expectedDuration: meta.duration,
         dir,
-        playlistPath: path2.join(dir, "stream.m3u8"),
-        process: null,
-        throttleTimer: null,
         token,
-        isThrottled: false,
+        batches: [],
+        nextBatchIndex: 0,
+        monitorTimer: null,
         isComplete: false,
         isKilled: false,
-        hasRetriedAuth: false,
+        consecutiveFailures: 0,
+        nextRetryAt: 0,
         error: null,
-        stderrTail: "",
         segmentCount: 0,
         cachedDuration: 0,
         highestRequestedSeg: 0,
@@ -916,14 +1036,17 @@ async function handleHlsRoutes(req, res) {
         totalBytes: 0,
         hasVideoHevc: (meta.videoCodec || "").toLowerCase() === "hevc",
         audioCodec: meta.audioCodec,
-        audioChannels: meta.audioChannels
+        audioChannels: meta.audioChannels,
+        isPausedAtWindowCap: false,
+        lastReq: req
       };
       supersedeOldSessions(fileId, audioIndex, sessionId);
       sessions.set(sessionId, session);
-      spawnFfmpegWorker(session, req);
+      spawnBatch(session, startTime);
+      startSessionMonitor(session);
     }
     session.lastAccess = Date.now();
-    evaluateThrottle(session);
+    evaluateWindow(session);
     const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, res);
     if (!ready) {
       if (!res.headersSent) {
@@ -937,27 +1060,27 @@ async function handleHlsRoutes(req, res) {
       }
       return true;
     }
-    const parsed = parseEventPlaylist(session.playlistPath);
-    const rewritten = rewritePlaylist(parsed.raw, session.id);
-    const cachedEnd = session.startTime + parsed.cachedDuration;
+    const playlist = buildMasterPlaylist(session);
+    const cachedEnd = session.startTime + session.cachedDuration;
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.setHeader("X-Nebula-Session", session.id);
     res.setHeader("X-Nebula-Start-Time", session.startTime.toString());
     res.setHeader("X-Nebula-Cached-End", cachedEnd.toFixed(2));
-    res.setHeader("X-Nebula-Throttled", session.isThrottled ? "1" : "0");
+    res.setHeader("X-Nebula-Throttled", session.isPausedAtWindowCap ? "1" : "0");
     res.setHeader("X-Nebula-Complete", session.isComplete ? "1" : "0");
-    res.end(rewritten);
+    res.end(playlist);
     return true;
   }
   if (pathname === "/api/hls/segment") {
     const sessionId = url.searchParams.get("session") || "";
+    const batchParam = url.searchParams.get("batch") || "0";
     const file = url.searchParams.get("file") || "";
-    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId) || !isSafeFilename(file)) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId) || !/^\d+$/.test(batchParam) || !isSafeFilename(file)) {
       res.statusCode = 400;
       res.setHeader("Content-Type", "text/plain");
-      res.end("Invalid session or filename");
+      res.end("Invalid session, batch, or filename");
       return true;
     }
     const session = sessions.get(sessionId);
@@ -967,21 +1090,34 @@ async function handleHlsRoutes(req, res) {
       res.end("HLS session not found or expired");
       return true;
     }
+    const batchIdx = parseInt(batchParam, 10);
+    const batch = session.batches.find((b) => b.index === batchIdx);
+    if (!batch) {
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("HLS batch not found");
+      return true;
+    }
     session.lastAccess = Date.now();
     const segMatch = file.match(/^seg_(\d+)\.m4s$/);
     if (segMatch) {
-      const segIdx = parseInt(segMatch[1], 10);
-      if (segIdx > session.highestRequestedSeg) {
-        session.highestRequestedSeg = segIdx;
+      let priorSegs = 0;
+      for (const b of session.batches) {
+        if (b.index >= batchIdx) break;
+        priorSegs += b.segments.length;
       }
-      evaluateThrottle(session);
+      const globalIdx = priorSegs + parseInt(segMatch[1], 10);
+      if (globalIdx > session.highestRequestedSeg) {
+        session.highestRequestedSeg = globalIdx;
+      }
+      evaluateWindow(session);
     }
-    const filePath = path2.join(session.dir, file);
+    const filePath = path2.join(batch.dir, file);
     if (!fs2.existsSync(filePath)) {
-      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, res);
+      const ready = await waitForFile(filePath, batch, session, SEGMENT_WAIT_TIMEOUT_MS, res);
       if (!ready || !fs2.existsSync(filePath)) {
         if (!res.headersSent) {
-          res.statusCode = session.isComplete ? 404 : 504;
+          res.statusCode = session.isComplete || batch.isFinished ? 404 : 504;
           res.setHeader("Content-Type", "text/plain");
           res.end("Segment unavailable");
         }
@@ -1025,6 +1161,7 @@ async function handleHlsRoutes(req, res) {
       return true;
     }
     session.lastAccess = Date.now();
+    session.lastReq = req;
     if (currentTimeParam !== null && currentTimeParam !== "") {
       const ct = parseFloat(currentTimeParam);
       if (!isNaN(ct) && ct >= 0) {
@@ -1032,9 +1169,10 @@ async function handleHlsRoutes(req, res) {
         session.lastHeartbeatAt = Date.now();
       }
     }
-    evaluateThrottle(session);
+    evaluateWindow(session);
     const cachedEnd = session.startTime + session.cachedDuration;
     const bufferedAhead = Math.max(0, cachedEnd - session.clientTime);
+    const activeBatch = getActiveBatch(session);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.setHeader("Cache-Control", "no-store");
@@ -1046,8 +1184,10 @@ async function handleHlsRoutes(req, res) {
         cachedDuration: session.cachedDuration,
         bufferedAhead,
         segmentCount: session.segmentCount,
+        batchCount: session.batches.length,
+        isExtending: Boolean(activeBatch),
         isComplete: session.isComplete,
-        isThrottled: session.isThrottled,
+        isThrottled: session.isPausedAtWindowCap,
         error: session.error
       })
     );

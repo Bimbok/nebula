@@ -1494,29 +1494,87 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     };
   }, [video.id, selectedAudioIndex, resumeTime, hlsRetryNonce]);
 
-  // Periodic heartbeat to server TranscodingThrottler & cached-ahead bar updater
+  // Periodic heartbeat to drive the server's rolling 6-minute buffer window,
+  // update the lookahead progress bar, and auto-recover if a window ever expires.
   useEffect(() => {
+    let lastRolloverAt = 0;
+
     const interval = setInterval(async () => {
       const sid = hlsSessionIdRef.current;
-      if (!sid || !videoRef.current) return;
-      const absTime = resumeTime + videoRef.current.currentTime;
+      const v = videoRef.current;
+      if (!sid || !v) return;
+
+      const absTime = resumeTime + v.currentTime;
       try {
         const res = await fetch(
           `/api/hls/status?session=${encodeURIComponent(sid)}&currentTime=${encodeURIComponent(absTime.toFixed(1))}`
         );
-        if (res.ok) {
-          const data = await res.json();
-          if (typeof data.cachedEnd === 'number' && data.cachedEnd > serverCachedEndRef.current) {
-            serverCachedEndRef.current = data.cachedEnd;
-            if (knownTotalDuration > 0) {
-              setServerCachedPercent(Math.min(100, Math.max(0, (data.cachedEnd / knownTotalDuration) * 100)));
-            }
+
+        // Session expired or server restarted: transparently roll over to a fresh window
+        if (res.status === 404) {
+          if (Date.now() - lastRolloverAt > 5000) {
+            lastRolloverAt = Date.now();
+            const seekSec = Math.floor(absTime);
+            pendingStreamSeekRef.current = true;
+            seekTargetTimeRef.current = seekSec;
+            serverCachedEndRef.current = seekSec;
+            setResumeTime(seekSec);
+            setCurrentTime(seekSec);
+            setHlsRetryNonce((prev) => prev + 1);
+          }
+          return;
+        }
+
+        if (!res.ok) return;
+        const data = await res.json();
+
+        if (typeof data.cachedEnd === 'number' && data.cachedEnd > serverCachedEndRef.current) {
+          serverCachedEndRef.current = data.cachedEnd;
+          const totalDur = knownTotalDurationRef.current;
+          if (totalDur > 0) {
+            setServerCachedPercent(Math.min(100, Math.max(0, (data.cachedEnd / totalDur) * 100)));
           }
         }
+
+        // Keep hls.js pulling segments when the server appends a new window batch
+        const bufferedAhead = typeof data.bufferedAhead === 'number' ? data.bufferedAhead : 0;
+        if (!data.isComplete && hlsRef.current && bufferedAhead < 240) {
+          try {
+            // Check browser RAM ahead of playhead; if < 120s and server has more, nudge loader
+            let ramAhead = 0;
+            for (let i = 0; i < v.buffered.length; i++) {
+              if (v.buffered.start(i) <= v.currentTime + 0.5 && v.currentTime <= v.buffered.end(i) + 0.5) {
+                ramAhead = v.buffered.end(i) - v.currentTime;
+                break;
+              }
+            }
+            if (ramAhead < 30 && data.cachedEnd > absTime + 2) {
+              hlsRef.current.startLoad();
+            }
+          } catch {}
+        }
+
+        // Final safety net: if the window stalled with an unrecoverable batch error and
+        // playback is nearly at the end of cached content, start a fresh session here.
+        if (
+          !data.isComplete &&
+          data.error &&
+          bufferedAhead <= 6 &&
+          Date.now() - lastRolloverAt > 8000
+        ) {
+          lastRolloverAt = Date.now();
+          const seekSec = Math.floor(absTime);
+          pendingStreamSeekRef.current = true;
+          seekTargetTimeRef.current = seekSec;
+          serverCachedEndRef.current = seekSec;
+          setResumeTime(seekSec);
+          setCurrentTime(seekSec);
+          setHlsRetryNonce((prev) => prev + 1);
+        }
       } catch {}
-    }, 4000);
+    }, 3000);
     return () => clearInterval(interval);
-  }, [resumeTime, knownTotalDuration]);
+  }, [resumeTime]);
 
   // Cleanly stop active server HLS worker when closing player or leaving page
   useEffect(() => {

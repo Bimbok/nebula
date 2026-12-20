@@ -48,10 +48,10 @@ Google Drive API (alt=media)
   * `/api/hls/segment`: Serves `init.mp4` and `seg_XXXXX.m4s` with `Content-Length` and `Cache-Control: public, max-age=86400, immutable` (strict path-traversal validation).
   * `/api/hls/status`: Heartbeat reporting client playhead time to the server throttler and returning `cachedEnd` / `bufferedAhead` for the player progress bar.
   * `/api/hls/stop`: Cleanly stops the active FFmpeg worker (`SIGCONT` then `SIGKILL`) when closing the player.
-* **Lookahead Window & Throttler:**
+* **Rolling Lookahead Window (No `SIGSTOP` Socket Stalls):**
   * Server caches up to **6 minutes ahead** (`LOOKAHEAD_SECONDS = 360`) on disk in `.cache/hls/` (2 GB LRU cap, 10-minute idle worker kill, 2-hour segment retention).
-  * Sends `SIGSTOP` once the buffer exceeds 6 minutes ahead of playback, and `SIGCONT` automatically when ahead buffer drops below 4.5 minutes.
-  * Frontend `hls.js` engine maintains a **5-minute forward RAM buffer** (`maxBufferLength: 300`, `maxBufferSize: 250MB`) and **2-minute back buffer** (`backBufferLength: 120`), with native Safari HLS fallback.
+  * Each FFmpeg batch fills a 6-minute window and exits cleanly (closing the Drive HTTPS socket instead of freezing it with `SIGSTOP`). Once remaining ahead buffer drops below **4 minutes** (`240s`), a fresh continuation batch automatically appends to the master `EVENT` playlist with `#EXT-X-DISCONTINUITY` and `#EXT-X-MAP`.
+  * Frontend `hls.js` engine maintains a **5-minute forward RAM buffer** (`maxBufferLength: 300`, `maxBufferSize: 250MB`) and **2-minute back buffer** (`backBufferLength: 120`), with automatic 404/stall rollover recovery and native Safari HLS fallback.
 * **Smart Auto-Codec & Self-Healing:**
   * Video passthrough (`-c:v copy`, adding `-tag:v hvc1` for HEVC compatibility).
   * Direct audio passthrough (`-c:a copy`) for `aac`/`mp3`/`flac`/`opus`; transparent AAC transcode (`128k` mono, `192k` stereo, `320k` surround) for `eac3`/`ac3`/`dts`/`truehd`.
