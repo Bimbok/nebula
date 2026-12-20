@@ -741,7 +741,6 @@ function spawnFfmpegWorker(session, req) {
   });
 }
 function findReusableSession(fileId, audioIndex, startTime) {
-  let best = null;
   for (const s of sessions.values()) {
     if (s.fileId !== fileId || s.audioIndex !== audioIndex || s.isKilled || s.error) {
       continue;
@@ -750,14 +749,8 @@ function findReusableSession(fileId, audioIndex, startTime) {
     if (Math.abs(s.startTime - startTime) <= 2) {
       return s;
     }
-    const cachedEnd = s.startTime + s.cachedDuration;
-    if (startTime >= s.startTime && startTime < cachedEnd - 3) {
-      if (!best || s.lastAccess > best.lastAccess) {
-        best = s;
-      }
-    }
   }
-  return best;
+  return null;
 }
 function supersedeOldSessions(fileId, audioIndex, keepSessionId) {
   for (const s of Array.from(sessions.values())) {
@@ -771,34 +764,36 @@ function supersedeOldSessions(fileId, audioIndex, keepSessionId) {
     if (oldest) destroySession(oldest);
   }
 }
-function waitForFirstSegment(session, timeoutMs, req) {
+function waitForFirstSegment(session, timeoutMs, res) {
   return new Promise((resolve) => {
     const started = Date.now();
     let aborted = false;
-    const onAbort = () => {
-      aborted = true;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+      }
     };
-    req.on("close", onAbort);
+    res.on("close", onClose);
     const check = () => {
       if (aborted) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(false);
         return;
       }
       updateSessionProgress(session);
       const initFile = path2.join(session.dir, "init.mp4");
       if (session.segmentCount >= 1 && fs2.existsSync(initFile)) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(true);
         return;
       }
       if (session.error || session.isComplete && session.segmentCount === 0) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(false);
         return;
       }
       if (Date.now() - started >= timeoutMs) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(false);
         return;
       }
@@ -807,32 +802,34 @@ function waitForFirstSegment(session, timeoutMs, req) {
     check();
   });
 }
-function waitForFile(filePath, session, timeoutMs, req) {
+function waitForFile(filePath, session, timeoutMs, res) {
   return new Promise((resolve) => {
     const started = Date.now();
     let aborted = false;
-    const onAbort = () => {
-      aborted = true;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+      }
     };
-    req.on("close", onAbort);
+    res.on("close", onClose);
     const check = () => {
       if (aborted) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(false);
         return;
       }
       if (fs2.existsSync(filePath)) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(true);
         return;
       }
       if (session.isComplete || session.isKilled || !session.process) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(fs2.existsSync(filePath));
         return;
       }
       if (Date.now() - started >= timeoutMs) {
-        req.off?.("close", onAbort);
+        res.off?.("close", onClose);
         resolve(false);
         return;
       }
@@ -927,7 +924,7 @@ async function handleHlsRoutes(req, res) {
     }
     session.lastAccess = Date.now();
     evaluateThrottle(session);
-    const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, req);
+    const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, res);
     if (!ready) {
       if (!res.headersSent) {
         res.statusCode = session.error ? 502 : 504;
@@ -981,7 +978,7 @@ async function handleHlsRoutes(req, res) {
     }
     const filePath = path2.join(session.dir, file);
     if (!fs2.existsSync(filePath)) {
-      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, req);
+      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, res);
       if (!ready || !fs2.existsSync(filePath)) {
         if (!res.headersSent) {
           res.statusCode = session.isComplete ? 404 : 504;

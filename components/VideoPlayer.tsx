@@ -437,6 +437,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const hlsSessionIdRef = useRef<string | null>(null);
   const serverCachedEndRef = useRef<number>(initialTime);
   const knownTotalDurationRef = useRef<number>(0);
+  const pendingSeekAtRef = useRef<number>(0);
+  const isLocalSeekRef = useRef<boolean>(false);
   const isPlayingRef = useRef<boolean>(true);
   const prevStreamKeyRef = useRef<string>('');
 
@@ -1021,11 +1023,18 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     touchStartPosRef.current = null;
   };
 
-  // Unified Seek Handler: Instant in-buffer seeking + fast stream restart when outside buffer
+  // Unified Seek Handler: 3-tier atomic seeking (RAM buffer -> HLS seekable playlist -> new session)
   const seekTo = useCallback(
     (targetSeconds: number) => {
-      const clamped = Math.max(0, Math.min(knownTotalDuration > 0 ? knownTotalDuration : Infinity, targetSeconds));
+      const totalDur = knownTotalDurationRef.current;
+      const clamped = Math.max(0, Math.min(totalDur > 0 ? totalDur : Infinity, targetSeconds));
       persistCurrentProgress(clamped);
+
+      // Record authoritative target immediately so rapid consecutive skips stack atomically
+      // and stale timeupdate frames cannot bounce the scrubber backward.
+      seekTargetTimeRef.current = clamped;
+      pendingSeekAtRef.current = Date.now();
+      setCurrentTime(clamped);
 
       // Update subtitle cue immediately to target position for instantaneous response
       if (subtitleCues.length > 0 && selectedSubtitleId !== 'off') {
@@ -1038,41 +1047,53 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
 
       // Tier 1: Check if target is already inside the browser RAM buffer (0ms instant seek)
       let isWithinRamBuffer = false;
-      let maxBufferedEnd = 0;
-
       if (v && v.buffered.length > 0 && targetRelative >= 0) {
         for (let i = 0; i < v.buffered.length; i++) {
           const bStart = v.buffered.start(i);
           const bEnd = v.buffered.end(i);
-          if (bEnd > maxBufferedEnd) maxBufferedEnd = bEnd;
-
-          if (targetRelative >= bStart - 0.25 && targetRelative <= bEnd + 0.5) {
+          if (targetRelative >= bStart - 0.25 && targetRelative <= bEnd - 0.1) {
             isWithinRamBuffer = true;
             break;
           }
         }
       }
 
-      // Tier 2: Check if target is inside the current server HLS disk cache window
-      // (loads directly from local SSD .m4s segments with zero FFmpeg restart!)
-      const isWithinServerCache =
-        targetRelative >= 0 &&
-        serverCachedEndRef.current > resumeTime &&
-        clamped <= serverCachedEndRef.current - 1;
+      // Tier 2: Check HTML5 v.seekable (actual range loaded in hls.js playlist).
+      // Never seek blindly past v.seekable.end because HTML5 silently clamps or ignores it!
+      let isWithinSeekable = false;
+      if (!isWithinRamBuffer && v && v.seekable && v.seekable.length > 0 && targetRelative >= 0) {
+        for (let i = 0; i < v.seekable.length; i++) {
+          const sStart = v.seekable.start(i);
+          const sEnd = v.seekable.end(i);
+          if (targetRelative >= sStart - 0.1 && targetRelative <= sEnd - 0.25) {
+            isWithinSeekable = true;
+            break;
+          }
+        }
+      }
 
-      if ((isWithinRamBuffer || isWithinServerCache) && v) {
-        // Local MSE seek: keeps HLS session and cached segments completely intact
+      if ((isWithinRamBuffer || isWithinSeekable) && v) {
         pendingStreamSeekRef.current = false;
-        seekTargetTimeRef.current = clamped;
-        isSeekingRef.current = false;
+        isSeekingRef.current = true;
+        isLocalSeekRef.current = true;
+
+        if (!isWithinRamBuffer && hlsRef.current) {
+          // Ensure hls.js immediately prioritizes loading segments at the seek target
+          try {
+            hlsRef.current.startLoad(targetRelative);
+          } catch {}
+        }
+
         v.currentTime = Math.max(0, targetRelative);
-        setCurrentTime(clamped);
+        // Only show loading spinner if segment is NOT already decoded in RAM
         if (!isWithinRamBuffer) {
           setIsBuffering(true);
         }
       } else {
-        // Tier 3: Target is outside both RAM buffer and server disk cache -> start new HLS session at keyframe
+        // Tier 3: Target is outside both RAM buffer and loaded HLS playlist -> start new HLS session
         pendingStreamSeekRef.current = true;
+        isSeekingRef.current = true;
+        isLocalSeekRef.current = false;
         const seekSec = Math.floor(clamped);
         seekTargetTimeRef.current = seekSec;
         serverCachedEndRef.current = seekSec;
@@ -1086,11 +1107,31 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
       discordPresenceService.updatePlayback({
         fileName: video.name,
         currentTime: clamped,
-        duration: knownTotalDuration,
-        isPlaying: isPlaying,
+        duration: totalDur,
+        isPlaying: isPlayingRef.current,
       });
     },
-    [knownTotalDuration, resumeTime, persistCurrentProgress, video.name, isPlaying, subtitleCues, selectedSubtitleId, subtitleOffset]
+    [resumeTime, persistCurrentProgress, video.name, subtitleCues, selectedSubtitleId, subtitleOffset]
+  );
+
+  // Atomic relative skip helper: always bases delta on in-flight target or live video clock
+  // so rapid double/triple taps (+10s, +10s, +10s) stack accurately to +30s.
+  const skipBy = useCallback(
+    (deltaSeconds: number) => {
+      const now = Date.now();
+      const hasRecentSeek = now - pendingSeekAtRef.current < 1500;
+      const v = videoRef.current;
+      const liveBase = hasRecentSeek
+        ? seekTargetTimeRef.current
+        : v
+        ? resumeTime + v.currentTime
+        : currentTime;
+      const totalDur = knownTotalDurationRef.current;
+      const maxTarget = totalDur > 1 ? totalDur - 0.5 : Infinity;
+      const nextTarget = Math.max(0, Math.min(maxTarget, liveBase + deltaSeconds));
+      seekTo(nextTarget);
+    },
+    [resumeTime, currentTime, seekTo]
   );
 
   // Scrubber Hover Tooltip logic
@@ -1156,10 +1197,10 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         v.muted = !v.muted;
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        seekTo(Math.max(0, currentTime - 10));
+        skipBy(-10);
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
-        seekTo(Math.min(knownTotalDuration > 0 ? knownTotalDuration : Infinity, currentTime + 10));
+        skipBy(10);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         const newVol = Math.min(1, volume + 0.1);
@@ -1182,13 +1223,17 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, toggleFullscreen, cycleAspectRatio, knownTotalDuration, currentTime, seekTo, togglePlay, volume, isMuted, showHotkeysModal, activeMenu]);
+  }, [onClose, toggleFullscreen, cycleAspectRatio, skipBy, togglePlay, volume, isMuted, showHotkeysModal, activeMenu]);
 
   // Audio track switching
   const handleAudioTrackChange = (newAudioIdxStr: string) => {
     resetControlsTimer(true);
     if (newAudioIdxStr === selectedAudioIndex) return;
     const seekSec = Math.floor(currentTime);
+    seekTargetTimeRef.current = seekSec;
+    pendingSeekAtRef.current = Date.now();
+    pendingStreamSeekRef.current = true;
+    isLocalSeekRef.current = false;
     serverCachedEndRef.current = seekSec;
     setBufferedPercent(0);
     setServerCachedPercent(0);
@@ -1337,6 +1382,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         maxBufferSize: 250 * 1000 * 1000, // 250 MB MSE budget for high-bitrate 1080p/4K
         backBufferLength: 120, // Retain 2 minutes behind playhead for 0ms rewinds
         maxBufferHole: 0.5,
+        nudgeOffset: 0.2,
+        nudgeMaxRetry: 5,
         fragLoadingTimeOut: 30000,
         manifestLoadingTimeOut: 35000,
         levelLoadingTimeOut: 20000,
@@ -1507,12 +1554,35 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   };
 
   const handleWaiting = () => {
-    setIsBuffering(true);
+    // Do not flash full buffering overlay during fast local RAM-buffer seeks
+    if (!isLocalSeekRef.current) {
+      setIsBuffering(true);
+    }
+  };
+
+  const handleSeeking = () => {
+    if (!pendingStreamSeekRef.current) {
+      isSeekingRef.current = true;
+    }
+  };
+
+  const handleSeeked = () => {
+    isSeekingRef.current = false;
+    isLocalSeekRef.current = false;
+    if (!pendingStreamSeekRef.current && videoRef.current) {
+      const absTime = resumeTime + videoRef.current.currentTime;
+      seekTargetTimeRef.current = absTime;
+      pendingSeekAtRef.current = 0;
+      setCurrentTime(absTime);
+      setIsBuffering(false);
+      syncSubtitleCue(absTime);
+    }
   };
 
   const handlePlaying = () => {
     setIsBuffering(false);
     setIsPlaying(true);
+    isLocalSeekRef.current = false;
     if (videoRef.current && videoRef.current.playbackRate !== playbackSpeed) {
       videoRef.current.playbackRate = playbackSpeed;
     }
@@ -1522,8 +1592,10 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     if (pendingStreamSeekRef.current) {
       pendingStreamSeekRef.current = false;
       isSeekingRef.current = false;
+      pendingSeekAtRef.current = 0;
       const absoluteTime = resumeTime + (videoRef.current?.currentTime || 0);
       seekTargetTimeRef.current = absoluteTime;
+      setCurrentTime(absoluteTime);
       syncSubtitleCue(absoluteTime);
     } else {
       syncSubtitleCue();
@@ -1553,8 +1625,19 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const handleTimeUpdate = () => {
     if (videoRef.current) {
       const absTime = resumeTime + videoRef.current.currentTime;
-      setCurrentTime(absTime);
       updateBuffered();
+
+      // Guard against stale pre-seek frames overwriting the UI scrubber while a seek settles
+      const seekInFlight =
+        pendingStreamSeekRef.current ||
+        isSeekingRef.current ||
+        (Date.now() - pendingSeekAtRef.current < 800 && Math.abs(absTime - seekTargetTimeRef.current) > 2);
+
+      if (seekInFlight) {
+        return;
+      }
+
+      setCurrentTime(absTime);
       syncSubtitleCue(absTime);
 
       // Throttle saving progress to localStorage every 4 seconds
@@ -1834,6 +1917,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
             onLoadStart={handleLoadStart}
             onCanPlay={handleCanPlay}
             onWaiting={handleWaiting}
+            onSeeking={handleSeeking}
+            onSeeked={handleSeeked}
             onPlaying={handlePlaying}
             onPause={handlePause}
             onTimeUpdate={handleTimeUpdate}
@@ -1847,13 +1932,13 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
           {/* Mobile Center Quick Controls (Rewind 10s, Big Play/Pause, Forward 10s) */}
           <div
             className={`sm:hidden absolute inset-0 flex items-center justify-center space-x-6 pointer-events-none transition-opacity duration-200 z-25 ${
-              isControlsVisible && !isBuffering ? 'opacity-100' : 'opacity-0'
+              isControlsVisible && (!isBuffering || isLocalSeekRef.current) ? 'opacity-100' : 'opacity-0'
             }`}
           >
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                seekTo(Math.max(0, currentTime - 10));
+                skipBy(-10);
                 resetControlsTimer(true);
               }}
               className="pointer-events-auto w-12 h-12 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition-transform shadow-lg"
@@ -1881,7 +1966,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                seekTo(Math.min(knownTotalDuration > 0 ? knownTotalDuration : Infinity, currentTime + 10));
+                skipBy(10);
                 resetControlsTimer(true);
               }}
               className="pointer-events-auto w-12 h-12 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition-transform shadow-lg"
@@ -2095,7 +2180,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
 
                 {/* Rewind 10s (Hidden on small mobile <420px; center screen buttons always present) */}
                 <button
-                  onClick={() => seekTo(Math.max(0, currentTime - 10))}
+                  onClick={() => skipBy(-10)}
                   className="hidden min-[420px]:flex sm:flex w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-300 hover:text-white items-center justify-center transition-all shrink-0"
                   title="Rewind 10s (Left Arrow)"
                 >
@@ -2104,7 +2189,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
 
                 {/* Fast-Forward 10s */}
                 <button
-                  onClick={() => seekTo(Math.min(knownTotalDuration > 0 ? knownTotalDuration : Infinity, currentTime + 10))}
+                  onClick={() => skipBy(10)}
                   className="hidden min-[420px]:flex sm:flex w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-300 hover:text-white items-center justify-center transition-all shrink-0"
                   title="Forward 10s (Right Arrow)"
                 >

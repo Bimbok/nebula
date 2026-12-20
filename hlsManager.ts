@@ -494,25 +494,18 @@ function spawnFfmpegWorker(session: HlsSession, req?: any) {
 }
 
 function findReusableSession(fileId: string, audioIndex: number, startTime: number): HlsSession | null {
-  let best: HlsSession | null = null;
   for (const s of sessions.values()) {
     if (s.fileId !== fileId || s.audioIndex !== audioIndex || s.isKilled || s.error) {
       continue;
     }
     updateSessionProgress(s);
-    // Exact match on startTime (e.g., playlist refresh during playback)
+    // Strict startTime match so client resumeTime + video.currentTime NEVER drifts
+    // from the FFmpeg session's actual PTS 0.000s anchor.
     if (Math.abs(s.startTime - startTime) <= 2) {
       return s;
     }
-    // Check if target startTime falls strictly inside this session's already-generated disk cache
-    const cachedEnd = s.startTime + s.cachedDuration;
-    if (startTime >= s.startTime && startTime < cachedEnd - 3) {
-      if (!best || s.lastAccess > best.lastAccess) {
-        best = s;
-      }
-    }
   }
-  return best;
+  return null;
 }
 
 function supersedeOldSessions(fileId: string, audioIndex: number, keepSessionId: string) {
@@ -535,36 +528,38 @@ function supersedeOldSessions(fileId: string, audioIndex: number, keepSessionId:
   }
 }
 
-function waitForFirstSegment(session: HlsSession, timeoutMs: number, req: any): Promise<boolean> {
+function waitForFirstSegment(session: HlsSession, timeoutMs: number, res: any): Promise<boolean> {
   return new Promise((resolve) => {
     const started = Date.now();
     let aborted = false;
 
-    const onAbort = () => {
-      aborted = true;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+      }
     };
-    req.on('close', onAbort);
+    res.on('close', onClose);
 
     const check = () => {
       if (aborted) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(false);
         return;
       }
       updateSessionProgress(session);
       const initFile = path.join(session.dir, 'init.mp4');
       if (session.segmentCount >= 1 && fs.existsSync(initFile)) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(true);
         return;
       }
       if (session.error || (session.isComplete && session.segmentCount === 0)) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(false);
         return;
       }
       if (Date.now() - started >= timeoutMs) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(false);
         return;
       }
@@ -574,34 +569,36 @@ function waitForFirstSegment(session: HlsSession, timeoutMs: number, req: any): 
   });
 }
 
-function waitForFile(filePath: string, session: HlsSession, timeoutMs: number, req: any): Promise<boolean> {
+function waitForFile(filePath: string, session: HlsSession, timeoutMs: number, res: any): Promise<boolean> {
   return new Promise((resolve) => {
     const started = Date.now();
     let aborted = false;
 
-    const onAbort = () => {
-      aborted = true;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        aborted = true;
+      }
     };
-    req.on('close', onAbort);
+    res.on('close', onClose);
 
     const check = () => {
       if (aborted) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(false);
         return;
       }
       if (fs.existsSync(filePath)) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(true);
         return;
       }
       if (session.isComplete || session.isKilled || !session.process) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(fs.existsSync(filePath));
         return;
       }
       if (Date.now() - started >= timeoutMs) {
-        req.off?.('close', onAbort);
+        res.off?.('close', onClose);
         resolve(false);
         return;
       }
@@ -719,7 +716,7 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
     evaluateThrottle(session);
 
     // Wait for init.mp4 + first segment before replying to hls.js
-    const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, req);
+    const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, res);
     if (!ready) {
       if (!res.headersSent) {
         res.statusCode = session.error ? 502 : 504;
@@ -784,7 +781,7 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
 
     const filePath = path.join(session.dir, file);
     if (!fs.existsSync(filePath)) {
-      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, req);
+      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, res);
       if (!ready || !fs.existsSync(filePath)) {
         if (!res.headersSent) {
           res.statusCode = session.isComplete ? 404 : 504;
