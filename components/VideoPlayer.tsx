@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import Hls from 'hls.js';
 import { GoogleDriveFile, AudioTrackInfo, SubtitleTrackInfo } from '../types';
 import Loader from './Loader';
 import { getWatchProgress, saveWatchProgress } from '../services/watchProgressService';
@@ -430,6 +431,13 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const [playbackError, setPlaybackError] = useState<{ message: string; code?: number } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [bufferedPercent, setBufferedPercent] = useState<number>(0);
+  const [serverCachedPercent, setServerCachedPercent] = useState<number>(0);
+  const [hlsRetryNonce, setHlsRetryNonce] = useState<number>(0);
+  const hlsRef = useRef<Hls | null>(null);
+  const hlsSessionIdRef = useRef<string | null>(null);
+  const serverCachedEndRef = useRef<number>(initialTime);
+  const knownTotalDurationRef = useRef<number>(0);
+  const isPlayingRef = useRef<boolean>(true);
   const prevStreamKeyRef = useRef<string>('');
 
   // Volume & Audio State
@@ -564,10 +572,20 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
       ? parseInt(video.videoMediaMetadata.durationMillis, 10) / 1000
       : 0;
 
-  // Stream URL calculation - Smart Auto-Codec direct pass or 320k Studio AAC handled transparently
+  // Direct stream URL kept for external players (VLC / MPV) and non-MSE fallback
   const currentStreamUrl = `/api/stream?fileId=${video.id}&token=${encodeURIComponent(streamTokenRef.current || token)}&audioIndex=${selectedAudioIndex}&startTime=${resumeTime}`;
+  // Adaptive fMP4 HLS playlist URL with 5-minute RAM buffer + 6-minute server disk cache
+  const hlsPlaylistUrl = `/api/hls/playlist.m3u8?fileId=${video.id}&audioIndex=${selectedAudioIndex}&startTime=${resumeTime}&token=${encodeURIComponent(streamTokenRef.current || token)}`;
 
   const absoluteStreamUrl = typeof window !== 'undefined' ? `${window.location.origin}${currentStreamUrl}` : currentStreamUrl;
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  useEffect(() => {
+    knownTotalDurationRef.current = knownTotalDuration;
+  }, [knownTotalDuration]);
 
   // Persist watch progress helper
   const persistCurrentProgress = useCallback(
@@ -1011,15 +1029,15 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
 
       // Update subtitle cue immediately to target position for instantaneous response
       if (subtitleCues.length > 0 && selectedSubtitleId !== 'off') {
-        const immediateText = findActiveCueText(subtitleCues, clamped, subtitleOffset);
+        const immediateText = findActiveCueText(subtitleCues, clamped - subtitleOffset);
         setActiveCueText(immediateText);
       }
 
       const v = videoRef.current;
       const targetRelative = clamped - resumeTime;
 
-      // Check if target is already inside the downloaded browser buffer
-      let isWithinBuffer = false;
+      // Tier 1: Check if target is already inside the browser RAM buffer (0ms instant seek)
+      let isWithinRamBuffer = false;
       let maxBufferedEnd = 0;
 
       if (v && v.buffered.length > 0 && targetRelative >= 0) {
@@ -1028,32 +1046,38 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
           const bEnd = v.buffered.end(i);
           if (bEnd > maxBufferedEnd) maxBufferedEnd = bEnd;
 
-          // Target is within this buffered range (allow 0.25s tolerance)
           if (targetRelative >= bStart - 0.25 && targetRelative <= bEnd + 0.5) {
-            isWithinBuffer = true;
+            isWithinRamBuffer = true;
             break;
           }
         }
-
-        // Also allow local seeking if target is within 8 seconds ahead of buffer end,
-        // because the open high-speed socket reaches it in ~100ms without restarting the stream!
-        if (!isWithinBuffer && targetRelative >= 0 && targetRelative <= maxBufferedEnd + 8) {
-          isWithinBuffer = true;
-        }
       }
 
-      if (isWithinBuffer && v) {
-        // Native local seek: Instantaneous with zero network request and zero buffer dump!
+      // Tier 2: Check if target is inside the current server HLS disk cache window
+      // (loads directly from local SSD .m4s segments with zero FFmpeg restart!)
+      const isWithinServerCache =
+        targetRelative >= 0 &&
+        serverCachedEndRef.current > resumeTime &&
+        clamped <= serverCachedEndRef.current - 1;
+
+      if ((isWithinRamBuffer || isWithinServerCache) && v) {
+        // Local MSE seek: keeps HLS session and cached segments completely intact
         pendingStreamSeekRef.current = false;
         seekTargetTimeRef.current = clamped;
         isSeekingRef.current = false;
         v.currentTime = Math.max(0, targetRelative);
         setCurrentTime(clamped);
+        if (!isWithinRamBuffer) {
+          setIsBuffering(true);
+        }
       } else {
-        // Target is outside buffer or before stream start: restart stream directly from new keyframe
+        // Tier 3: Target is outside both RAM buffer and server disk cache -> start new HLS session at keyframe
         pendingStreamSeekRef.current = true;
         const seekSec = Math.floor(clamped);
         seekTargetTimeRef.current = seekSec;
+        serverCachedEndRef.current = seekSec;
+        setBufferedPercent(0);
+        setServerCachedPercent(0);
         setResumeTime(seekSec);
         setCurrentTime(seekSec);
         setIsBuffering(true);
@@ -1165,6 +1189,9 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     resetControlsTimer(true);
     if (newAudioIdxStr === selectedAudioIndex) return;
     const seekSec = Math.floor(currentTime);
+    serverCachedEndRef.current = seekSec;
+    setBufferedPercent(0);
+    setServerCachedPercent(0);
     setResumeTime(seekSec);
     setCurrentTime(seekSec);
     setSelectedAudioIndex(newAudioIdxStr);
@@ -1244,27 +1271,225 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     }
   }, [knownTotalDuration, resumeTime]);
 
-  // Seamless stream reload without remounting the video element
-  // Crucial: Only reload the stream when file ID, audio track, or seek resumeTime changes.
-  // Never reload or reset playback when the auth token is refreshed in the background!
+  // Attach HLS.js engine with 5-minute lookahead buffer & 2-minute back buffer.
+  // Crucial: Only re-initializes when fileId, audioIndex, resumeTime, or explicit retry changes.
+  // Never tears down playback during silent background auth token refreshes!
   useEffect(() => {
-    const streamKey = `${video.id}_${selectedAudioIndex}_${resumeTime}`;
-    if (!prevStreamKeyRef.current) {
-      prevStreamKeyRef.current = streamKey;
-      return;
+    const v = videoRef.current;
+    if (!v) return;
+
+    const streamKey = `${video.id}_${selectedAudioIndex}_${resumeTime}_${hlsRetryNonce}`;
+    prevStreamKeyRef.current = streamKey;
+
+    const previousSessionId = hlsSessionIdRef.current;
+    hlsSessionIdRef.current = null;
+    serverCachedEndRef.current = resumeTime;
+    setPlaybackError(null);
+    setIsBuffering(true);
+
+    let destroyed = false;
+    let networkRetryCount = 0;
+    let mediaRecoveryCount = 0;
+
+    // Cleanly tear down any previous HLS instance
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.stopLoad();
+        hlsRef.current.detachMedia();
+        hlsRef.current.destroy();
+      } catch {}
+      hlsRef.current = null;
     }
-    if (prevStreamKeyRef.current !== streamKey) {
-      prevStreamKeyRef.current = streamKey;
-      if (videoRef.current) {
-        setIsBuffering(true);
-        videoRef.current.load();
-        if (isPlaying) {
-          const p = videoRef.current.play();
-          if (p !== undefined) p.catch(() => {});
+
+    const updateCachedFromHeader = (networkDetails: any) => {
+      if (!networkDetails) return;
+      const getHeader = (name: string): string | null => {
+        if (typeof networkDetails.getResponseHeader === 'function') {
+          return networkDetails.getResponseHeader(name);
+        }
+        if (networkDetails.headers && typeof networkDetails.headers.get === 'function') {
+          return networkDetails.headers.get(name);
+        }
+        return null;
+      };
+      const sid = getHeader('X-Nebula-Session');
+      if (sid) hlsSessionIdRef.current = sid;
+      const cachedEndHeader = getHeader('X-Nebula-Cached-End');
+      if (cachedEndHeader) {
+        const parsedEnd = parseFloat(cachedEndHeader);
+        if (!isNaN(parsedEnd) && parsedEnd > serverCachedEndRef.current) {
+          serverCachedEndRef.current = parsedEnd;
+          const totalDur = knownTotalDurationRef.current;
+          if (totalDur > 0) {
+            setServerCachedPercent(Math.min(100, Math.max(0, (parsedEnd / totalDur) * 100)));
+          }
         }
       }
+    };
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        startPosition: 0, // Play from beginning of EVENT playlist, never jump to live edge
+        maxBufferLength: 300, // Maintain 5-minute forward buffer window in browser RAM
+        maxMaxBufferLength: 600, // Allow up to 10 minutes on lower-bitrate titles
+        maxBufferSize: 250 * 1000 * 1000, // 250 MB MSE budget for high-bitrate 1080p/4K
+        backBufferLength: 120, // Retain 2 minutes behind playhead for 0ms rewinds
+        maxBufferHole: 0.5,
+        fragLoadingTimeOut: 30000,
+        manifestLoadingTimeOut: 35000,
+        levelLoadingTimeOut: 20000,
+        fragLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 6,
+        manifestLoadingMaxRetry: 3,
+      });
+
+      hlsRef.current = hls;
+
+      hls.on(Hls.Events.MANIFEST_LOADED, (_event, data) => {
+        if (destroyed) return;
+        updateCachedFromHeader(data.networkDetails);
+      });
+
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        if (destroyed) return;
+        updateCachedFromHeader(data.networkDetails);
+      });
+
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        if (destroyed) return;
+        updateCachedFromHeader(data.networkDetails);
+      });
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (destroyed) return;
+        if (isPlayingRef.current) {
+          const p = v.play();
+          if (p !== undefined) p.catch(() => {});
+        }
+      });
+
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (destroyed) return;
+        if (!data.fatal) return;
+
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (networkRetryCount < 3) {
+            networkRetryCount++;
+            setTimeout(() => {
+              if (!destroyed && hlsRef.current === hls) {
+                hls.startLoad();
+              }
+            }, 1000 * networkRetryCount);
+            return;
+          }
+          setIsBuffering(false);
+          setPlaybackError({
+            message: 'Network error while fetching HLS segments from Google Drive. Click Retry or open in VLC / MPV.',
+          });
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (mediaRecoveryCount < 2) {
+            mediaRecoveryCount++;
+            hls.recoverMediaError();
+            return;
+          }
+          setIsBuffering(false);
+          setPlaybackError({
+            message: 'Media decode error: This codec may not be supported by your browser (e.g. 10-bit HEVC). Try switching audio tracks or open in VLC / MPV.',
+          });
+        } else {
+          setIsBuffering(false);
+          setPlaybackError({
+            message: 'Fatal streaming error. Please retry playback or open in VLC / MPV.',
+          });
+        }
+      });
+
+      hls.loadSource(hlsPlaylistUrl);
+      hls.attachMedia(v);
+    } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+      // Native HLS fallback for Safari / iOS
+      v.src = hlsPlaylistUrl;
+      v.load();
+      if (isPlayingRef.current) {
+        const p = v.play();
+        if (p !== undefined) p.catch(() => {});
+      }
+    } else {
+      // Direct stream fallback for legacy engines without MSE or native HLS
+      v.src = currentStreamUrl;
+      v.load();
+      if (isPlayingRef.current) {
+        const p = v.play();
+        if (p !== undefined) p.catch(() => {});
+      }
     }
-  }, [video.id, selectedAudioIndex, resumeTime, isPlaying]);
+
+    // Stop superseded server session if a different session was active
+    if (previousSessionId && previousSessionId !== hlsSessionIdRef.current) {
+      fetch(`/api/hls/stop?session=${encodeURIComponent(previousSessionId)}`, {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => {});
+    }
+
+    return () => {
+      destroyed = true;
+      if (hlsRef.current) {
+        try {
+          hlsRef.current.stopLoad();
+          hlsRef.current.detachMedia();
+          hlsRef.current.destroy();
+        } catch {}
+        hlsRef.current = null;
+      }
+    };
+  }, [video.id, selectedAudioIndex, resumeTime, hlsRetryNonce]);
+
+  // Periodic heartbeat to server TranscodingThrottler & cached-ahead bar updater
+  useEffect(() => {
+    const interval = setInterval(async () => {
+      const sid = hlsSessionIdRef.current;
+      if (!sid || !videoRef.current) return;
+      const absTime = resumeTime + videoRef.current.currentTime;
+      try {
+        const res = await fetch(
+          `/api/hls/status?session=${encodeURIComponent(sid)}&currentTime=${encodeURIComponent(absTime.toFixed(1))}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data.cachedEnd === 'number' && data.cachedEnd > serverCachedEndRef.current) {
+            serverCachedEndRef.current = data.cachedEnd;
+            if (knownTotalDuration > 0) {
+              setServerCachedPercent(Math.min(100, Math.max(0, (data.cachedEnd / knownTotalDuration) * 100)));
+            }
+          }
+        }
+      } catch {}
+    }, 4000);
+    return () => clearInterval(interval);
+  }, [resumeTime, knownTotalDuration]);
+
+  // Cleanly stop active server HLS worker when closing player or leaving page
+  useEffect(() => {
+    const stopActiveHls = () => {
+      const sid = hlsSessionIdRef.current;
+      if (!sid) return;
+      hlsSessionIdRef.current = null;
+      const stopUrl = `/api/hls/stop?session=${encodeURIComponent(sid)}`;
+      if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
+        navigator.sendBeacon(stopUrl);
+      } else {
+        fetch(stopUrl, { method: 'POST', keepalive: true }).catch(() => {});
+      }
+    };
+    window.addEventListener('beforeunload', stopActiveHls);
+    return () => {
+      window.removeEventListener('beforeunload', stopActiveHls);
+      stopActiveHls();
+    };
+  }, []);
 
   // Video event handlers
   const handleLoadStart = () => {
@@ -1600,7 +1825,6 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         >
           <video
             ref={videoRef}
-            src={currentStreamUrl}
             controls={false}
             autoPlay
             playsInline
@@ -1764,7 +1988,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
                 <button
                   onClick={() => {
                     setPlaybackError(null);
-                    if (videoRef.current) videoRef.current.load();
+                    setHlsRetryNonce((prev) => prev + 1);
                   }}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-medium transition-all shadow"
                 >
@@ -1815,9 +2039,17 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
                 onMouseLeave={handleScrubberMouseLeave}
                 className="relative h-1.5 hover:h-2 rounded-full cursor-pointer transition-all duration-150 overflow-hidden group flex items-center bg-white/[0.12]"
               >
-                {/* Buffered Lookahead Bar */}
+                {/* Server-side Disk Cache Lookahead Bar (up to 6 min ahead) */}
+                {serverCachedPercent > 0 && (
+                  <div
+                    className="absolute left-0 top-0 bottom-0 bg-indigo-400/[0.2] rounded-full transition-all duration-300 pointer-events-none"
+                    style={{ width: `${Math.min(100, Math.max(progressPercent, bufferedPercent, serverCachedPercent))}%` }}
+                  />
+                )}
+
+                {/* Browser RAM Buffered Lookahead Bar (up to 5 min ahead) */}
                 <div
-                  className="absolute left-0 top-0 bottom-0 bg-white/[0.22] rounded-full transition-all duration-150 pointer-events-none"
+                  className="absolute left-0 top-0 bottom-0 bg-white/[0.28] rounded-full transition-all duration-150 pointer-events-none"
                   style={{ width: `${Math.min(100, Math.max(progressPercent, bufferedPercent))}%` }}
                 />
 

@@ -13,6 +13,7 @@ import {
   getOrRefreshToken,
   handleGoogleDrive401,
 } from './authManager';
+import { handleHlsRoutes } from './hlsManager';
 
 function getLocalNetworkIp(): string {
   try {
@@ -110,6 +111,14 @@ function streamProxyPlugin() {
     // -------------------------------------------------------------
     if (rawUrl.startsWith('/api/auth/')) {
       const handled = await handleAuthRoutes(req, res);
+      if (handled) return;
+    }
+
+    // -------------------------------------------------------------
+    // HLS Adaptive Segment Routes (/api/hls/playlist.m3u8, /api/hls/segment, /api/hls/status, /api/hls/stop)
+    // -------------------------------------------------------------
+    if (rawUrl.startsWith('/api/hls/')) {
+      const handled = await handleHlsRoutes(req, res);
       if (handled) return;
     }
 
@@ -247,6 +256,7 @@ function streamProxyPlugin() {
                 if (formatTagDur > probedDuration) probedDuration = formatTagDur;
               }
 
+              const videoStream = streams.find((s: any) => s.codec_type === 'video');
               const audioStreams = streams.filter((s: any) => s.codec_type === 'audio');
               const subtitleStreams = streams.filter((s: any) => s.codec_type === 'subtitle');
 
@@ -284,6 +294,7 @@ function streamProxyPlugin() {
                 audioTracks,
                 subtitleTracks,
                 duration: probedDuration,
+                videoCodec: videoStream?.codec_name || undefined,
               };
 
               // Cache in memory and persist on disk

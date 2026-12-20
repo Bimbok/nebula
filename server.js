@@ -1,9 +1,9 @@
 // server.ts
 import http from "node:http";
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn, execFile } from "node:child_process";
+import { spawn as spawn2, execFile as execFile2 } from "node:child_process";
 import { Readable } from "node:stream";
 import os from "node:os";
 
@@ -319,6 +319,760 @@ async function handleAuthRoutes(req, res) {
   return false;
 }
 
+// hlsManager.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import crypto from "node:crypto";
+import { spawn, execFile } from "node:child_process";
+var HLS_CACHE_ROOT = path2.resolve(".cache", "hls");
+var META_CACHE_DIR = path2.resolve(".cache", "metadata");
+var HLS_SEGMENT_DURATION = 3;
+var LOOKAHEAD_SECONDS = 360;
+var RESUME_THRESHOLD_SECONDS = 270;
+var MAX_ACTIVE_SESSIONS = 4;
+var IDLE_KILL_MS = 10 * 60 * 1e3;
+var SESSION_RETENTION_MS = 2 * 60 * 60 * 1e3;
+var MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+var FIRST_SEGMENT_TIMEOUT_MS = 3e4;
+var SEGMENT_WAIT_TIMEOUT_MS = 25e3;
+var sessions = /* @__PURE__ */ new Map();
+try {
+  if (fs2.existsSync(HLS_CACHE_ROOT)) {
+    for (const entry of fs2.readdirSync(HLS_CACHE_ROOT)) {
+      const fullPath = path2.join(HLS_CACHE_ROOT, entry);
+      try {
+        fs2.rmSync(fullPath, { recursive: true, force: true });
+      } catch {
+      }
+    }
+  } else {
+    fs2.mkdirSync(HLS_CACHE_ROOT, { recursive: true });
+  }
+} catch (err) {
+  console.warn("[Nebula HLS] Failed to initialize HLS cache directory:", err);
+}
+function sanitizeId(raw) {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+}
+function isSafeFilename(name) {
+  return /^(init\.mp4|seg_\d{5,}\.m4s)$/.test(name);
+}
+function parseDurationValue(val) {
+  if (!val) return 0;
+  if (typeof val === "number") return isFinite(val) && !isNaN(val) ? val : 0;
+  if (typeof val !== "string") return 0;
+  const trimmed = val.trim();
+  if (trimmed.includes(":")) {
+    const parts = trimmed.split(":");
+    if (parts.length === 3) {
+      return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
+    }
+    if (parts.length === 2) {
+      return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
+    }
+  }
+  const n = parseFloat(trimmed);
+  return isNaN(n) ? 0 : n;
+}
+function readCachedMetadata(fileId, audioIndex) {
+  const safeFileId = sanitizeId(fileId);
+  const metaFile = path2.join(META_CACHE_DIR, `${safeFileId}.json`);
+  if (!fs2.existsSync(metaFile)) {
+    return { audioCodec: null, audioChannels: null, videoCodec: null, duration: 0 };
+  }
+  try {
+    const parsed = JSON.parse(fs2.readFileSync(metaFile, "utf8"));
+    const track = Array.isArray(parsed.audioTracks) ? parsed.audioTracks[audioIndex] : null;
+    return {
+      audioCodec: track?.codec || null,
+      audioChannels: typeof track?.channels === "number" ? track.channels : null,
+      videoCodec: parsed.videoCodec || null,
+      duration: parseDurationValue(parsed.duration)
+    };
+  } catch {
+    return { audioCodec: null, audioChannels: null, videoCodec: null, duration: 0 };
+  }
+}
+async function probeCodecQuick(fileId, audioIndex, token) {
+  const existing = readCachedMetadata(fileId, audioIndex);
+  if (existing.audioCodec) return existing;
+  return new Promise((resolve) => {
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const headersParam = `Authorization: Bearer ${token}\r
+`;
+    const args = [
+      "-v",
+      "error",
+      "-headers",
+      headersParam,
+      "-show_entries",
+      "format=duration:stream=index,codec_type,codec_name,channels",
+      "-of",
+      "json",
+      driveUrl
+    ];
+    execFile("ffprobe", args, { timeout: 15e3, maxBuffer: 5 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) {
+        return resolve(existing);
+      }
+      try {
+        const data = JSON.parse(stdout);
+        const streams = data.streams || [];
+        const videoStream = streams.find((s) => s.codec_type === "video");
+        const audioStreams = streams.filter((s) => s.codec_type === "audio");
+        const audioStream = audioStreams[audioIndex];
+        resolve({
+          audioCodec: audioStream?.codec_name || null,
+          audioChannels: typeof audioStream?.channels === "number" ? audioStream.channels : null,
+          videoCodec: videoStream?.codec_name || null,
+          duration: parseDurationValue(data.format?.duration) || existing.duration
+        });
+      } catch {
+        resolve(existing);
+      }
+    });
+  });
+}
+function getAudioArgs(codec, channels) {
+  const normalized = (codec || "").toLowerCase();
+  if (["aac", "mp3", "flac", "opus"].includes(normalized)) {
+    return ["-c:a", "copy"];
+  }
+  let bitrate = "320k";
+  if (channels !== null && channels > 0) {
+    if (channels === 1) bitrate = "128k";
+    else if (channels === 2) bitrate = "192k";
+    else bitrate = "320k";
+  }
+  return ["-c:a", "aac", "-b:a", bitrate];
+}
+function parseEventPlaylist(playlistPath) {
+  if (!fs2.existsSync(playlistPath)) {
+    return { raw: "", segmentCount: 0, cachedDuration: 0, hasEndList: false, hasInit: false };
+  }
+  try {
+    const raw = fs2.readFileSync(playlistPath, "utf8");
+    let segmentCount = 0;
+    let cachedDuration = 0;
+    const extInfRegex = /#EXTINF:([0-9.]+)/g;
+    let match;
+    while ((match = extInfRegex.exec(raw)) !== null) {
+      segmentCount++;
+      cachedDuration += parseFloat(match[1]) || 0;
+    }
+    return {
+      raw,
+      segmentCount,
+      cachedDuration,
+      hasEndList: raw.includes("#EXT-X-ENDLIST"),
+      hasInit: raw.includes("init.mp4")
+    };
+  } catch {
+    return { raw: "", segmentCount: 0, cachedDuration: 0, hasEndList: false, hasInit: false };
+  }
+}
+function rewritePlaylist(raw, sessionId) {
+  const encodedSession = encodeURIComponent(sessionId);
+  return raw.replace(
+    /URI="init\.mp4"/g,
+    `URI="/api/hls/segment?session=${encodedSession}&file=init.mp4"`
+  ).replace(
+    /^(seg_\d{5,}\.m4s)\s*$/gm,
+    `/api/hls/segment?session=${encodedSession}&file=$1`
+  );
+}
+function updateSessionProgress(session) {
+  const info = parseEventPlaylist(session.playlistPath);
+  session.segmentCount = info.segmentCount;
+  session.cachedDuration = info.cachedDuration;
+  if (info.hasEndList) {
+    session.isComplete = true;
+  }
+}
+function signalProcess(session, signal) {
+  if (!session.process || session.process.exitCode !== null || session.process.killed) {
+    return;
+  }
+  if (process.platform === "win32" && (signal === "SIGSTOP" || signal === "SIGCONT")) {
+    return;
+  }
+  try {
+    session.process.kill(signal);
+  } catch {
+  }
+}
+function evaluateThrottle(session) {
+  if (!session.process || session.isComplete || session.isKilled || session.process.exitCode !== null) {
+    return;
+  }
+  if (process.platform === "win32") return;
+  updateSessionProgress(session);
+  const hasRecentHeartbeat = Date.now() - session.lastHeartbeatAt < 15e3;
+  const playheadRelative = hasRecentHeartbeat ? Math.max(0, session.clientTime - session.startTime) : session.highestRequestedSeg * HLS_SEGMENT_DURATION;
+  const aheadSeconds = session.cachedDuration - playheadRelative;
+  if (!session.isThrottled && aheadSeconds >= LOOKAHEAD_SECONDS) {
+    session.isThrottled = true;
+    signalProcess(session, "SIGSTOP");
+  } else if (session.isThrottled && aheadSeconds <= RESUME_THRESHOLD_SECONDS) {
+    session.isThrottled = false;
+    signalProcess(session, "SIGCONT");
+  }
+}
+function killSessionProcess(session) {
+  if (session.throttleTimer) {
+    clearInterval(session.throttleTimer);
+    session.throttleTimer = null;
+  }
+  if (session.isKilled) return;
+  session.isKilled = true;
+  if (session.process && session.process.exitCode === null) {
+    if (session.isThrottled) {
+      session.isThrottled = false;
+      signalProcess(session, "SIGCONT");
+    }
+    signalProcess(session, "SIGKILL");
+  }
+  session.process = null;
+}
+function removeSessionDir(session) {
+  try {
+    if (fs2.existsSync(session.dir)) {
+      fs2.rmSync(session.dir, { recursive: true, force: true });
+    }
+  } catch {
+  }
+}
+function destroySession(session) {
+  killSessionProcess(session);
+  removeSessionDir(session);
+  sessions.delete(session.id);
+}
+function computeDirSize(dirPath) {
+  let total = 0;
+  try {
+    if (!fs2.existsSync(dirPath)) return 0;
+    for (const file of fs2.readdirSync(dirPath)) {
+      try {
+        const st = fs2.statSync(path2.join(dirPath, file));
+        if (st.isFile()) total += st.size;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return total;
+}
+function enforceCacheLimits() {
+  const now = Date.now();
+  const list = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
+  for (const s of list) {
+    const idleMs = now - s.lastAccess;
+    if (idleMs > IDLE_KILL_MS && s.process && s.process.exitCode === null) {
+      killSessionProcess(s);
+    }
+    if (idleMs > SESSION_RETENTION_MS) {
+      destroySession(s);
+    }
+  }
+  const remaining = Array.from(sessions.values()).sort((a, b) => a.lastAccess - b.lastAccess);
+  let totalBytes = 0;
+  for (const s of remaining) {
+    s.totalBytes = computeDirSize(s.dir);
+    totalBytes += s.totalBytes;
+  }
+  for (const s of remaining) {
+    if (totalBytes <= MAX_CACHE_BYTES) break;
+    if (remaining.length <= 1) break;
+    if (now - s.lastAccess < 3e4) continue;
+    totalBytes -= s.totalBytes;
+    destroySession(s);
+  }
+}
+var reaperTimer = setInterval(enforceCacheLimits, 6e4);
+if (typeof reaperTimer.unref === "function") {
+  reaperTimer.unref();
+}
+function cleanupAllSessions() {
+  for (const session of Array.from(sessions.values())) {
+    killSessionProcess(session);
+  }
+}
+process.on("exit", cleanupAllSessions);
+process.on("SIGINT", () => {
+  cleanupAllSessions();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  cleanupAllSessions();
+  process.exit(0);
+});
+function spawnFfmpegWorker(session, req) {
+  if (!fs2.existsSync(session.dir)) {
+    fs2.mkdirSync(session.dir, { recursive: true });
+  }
+  const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(session.fileId)}?alt=media`;
+  const headersParam = `Authorization: Bearer ${session.token}\r
+`;
+  const audioArgs = getAudioArgs(session.audioCodec, session.audioChannels);
+  const videoTagArgs = [];
+  if (session.hasVideoHevc) {
+    videoTagArgs.push("-tag:v", "hvc1");
+  }
+  const ffmpegArgs = [
+    "-loglevel",
+    "warning",
+    "-reconnect",
+    "1",
+    "-reconnect_streamed",
+    "1",
+    "-reconnect_on_network_error",
+    "1",
+    "-reconnect_delay_max",
+    "2",
+    "-multiple_requests",
+    "1",
+    "-tcp_nodelay",
+    "1",
+    "-recv_buffer_size",
+    "16777216",
+    "-analyzeduration",
+    "4000000",
+    "-probesize",
+    "10000000",
+    "-noaccurate_seek",
+    "-ss",
+    session.startTime.toString(),
+    "-headers",
+    headersParam,
+    "-i",
+    driveUrl,
+    "-map",
+    "0:v:0",
+    "-map",
+    `0:a:${session.audioIndex}`,
+    "-c:v",
+    "copy",
+    ...videoTagArgs,
+    ...audioArgs,
+    "-avoid_negative_ts",
+    "make_zero",
+    "-max_muxing_queue_size",
+    "4096",
+    "-f",
+    "hls",
+    "-hls_time",
+    HLS_SEGMENT_DURATION.toString(),
+    "-hls_list_size",
+    "0",
+    "-hls_playlist_type",
+    "event",
+    "-hls_segment_type",
+    "fmp4",
+    "-hls_fmp4_init_filename",
+    "init.mp4",
+    "-hls_flags",
+    "independent_segments+temp_file",
+    "-hls_segment_filename",
+    path2.join(session.dir, "seg_%05d.m4s"),
+    session.playlistPath
+  ];
+  session.isKilled = false;
+  session.isThrottled = false;
+  session.isComplete = false;
+  session.error = null;
+  session.stderrTail = "";
+  const proc = spawn("ffmpeg", ffmpegArgs);
+  session.process = proc;
+  if (session.throttleTimer) {
+    clearInterval(session.throttleTimer);
+  }
+  session.throttleTimer = setInterval(() => {
+    evaluateThrottle(session);
+  }, 1e3);
+  if (typeof session.throttleTimer.unref === "function") {
+    session.throttleTimer.unref();
+  }
+  proc.stderr?.on("data", (chunk) => {
+    const text = chunk.toString();
+    session.stderrTail = (session.stderrTail + text).slice(-2e3);
+    if (!text.includes("Discarding stream metadata") && !text.includes("clamping to max")) {
+      const trimmed = text.trim();
+      if (trimmed) {
+        console.warn(`[Nebula HLS ${session.id}]`, trimmed);
+      }
+    }
+    evaluateThrottle(session);
+  });
+  proc.on("error", (err) => {
+    console.error(`[Nebula HLS ${session.id}] Spawn error:`, err);
+    session.error = `FFmpeg error: ${err.message}`;
+  });
+  proc.on("close", async (code) => {
+    if (session.throttleTimer) {
+      clearInterval(session.throttleTimer);
+      session.throttleTimer = null;
+    }
+    if (session.process === proc) {
+      session.process = null;
+    }
+    updateSessionProgress(session);
+    if (session.isKilled) {
+      return;
+    }
+    const looksLike401 = /401|Unauthorized|Server returned 401/i.test(session.stderrTail);
+    if (looksLike401 && session.segmentCount === 0 && !session.hasRetriedAuth && req) {
+      session.hasRetriedAuth = true;
+      try {
+        const freshToken = await handleGoogleDrive401(req);
+        if (freshToken && !session.isKilled) {
+          session.token = freshToken;
+          console.log(`[Nebula HLS ${session.id}] Refreshed Google token after 401, retrying worker`);
+          spawnFfmpegWorker(session, req);
+          return;
+        }
+      } catch {
+      }
+    }
+    if (code === 0) {
+      session.isComplete = true;
+    } else if (session.segmentCount === 0 && !session.error) {
+      session.error = session.stderrTail.trim() || `FFmpeg exited with code ${code}`;
+    }
+  });
+}
+function findReusableSession(fileId, audioIndex, startTime) {
+  let best = null;
+  for (const s of sessions.values()) {
+    if (s.fileId !== fileId || s.audioIndex !== audioIndex || s.isKilled || s.error) {
+      continue;
+    }
+    updateSessionProgress(s);
+    if (Math.abs(s.startTime - startTime) <= 2) {
+      return s;
+    }
+    const cachedEnd = s.startTime + s.cachedDuration;
+    if (startTime >= s.startTime && startTime < cachedEnd - 3) {
+      if (!best || s.lastAccess > best.lastAccess) {
+        best = s;
+      }
+    }
+  }
+  return best;
+}
+function supersedeOldSessions(fileId, audioIndex, keepSessionId) {
+  for (const s of Array.from(sessions.values())) {
+    if (s.fileId === fileId && s.audioIndex === audioIndex && s.id !== keepSessionId) {
+      destroySession(s);
+    }
+  }
+  const active = Array.from(sessions.values()).filter((s) => s.id !== keepSessionId).sort((a, b) => a.lastAccess - b.lastAccess);
+  while (active.length >= MAX_ACTIVE_SESSIONS) {
+    const oldest = active.shift();
+    if (oldest) destroySession(oldest);
+  }
+}
+function waitForFirstSegment(session, timeoutMs, req) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+    };
+    req.on("close", onAbort);
+    const check = () => {
+      if (aborted) {
+        req.off?.("close", onAbort);
+        resolve(false);
+        return;
+      }
+      updateSessionProgress(session);
+      const initFile = path2.join(session.dir, "init.mp4");
+      if (session.segmentCount >= 1 && fs2.existsSync(initFile)) {
+        req.off?.("close", onAbort);
+        resolve(true);
+        return;
+      }
+      if (session.error || session.isComplete && session.segmentCount === 0) {
+        req.off?.("close", onAbort);
+        resolve(false);
+        return;
+      }
+      if (Date.now() - started >= timeoutMs) {
+        req.off?.("close", onAbort);
+        resolve(false);
+        return;
+      }
+      setTimeout(check, 120);
+    };
+    check();
+  });
+}
+function waitForFile(filePath, session, timeoutMs, req) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+    };
+    req.on("close", onAbort);
+    const check = () => {
+      if (aborted) {
+        req.off?.("close", onAbort);
+        resolve(false);
+        return;
+      }
+      if (fs2.existsSync(filePath)) {
+        req.off?.("close", onAbort);
+        resolve(true);
+        return;
+      }
+      if (session.isComplete || session.isKilled || !session.process) {
+        req.off?.("close", onAbort);
+        resolve(fs2.existsSync(filePath));
+        return;
+      }
+      if (Date.now() - started >= timeoutMs) {
+        req.off?.("close", onAbort);
+        resolve(false);
+        return;
+      }
+      setTimeout(check, 100);
+    };
+    check();
+  });
+}
+function setCorsHeaders(res) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS");
+  res.setHeader(
+    "Access-Control-Expose-Headers",
+    "X-Nebula-Session, X-Nebula-Start-Time, X-Nebula-Cached-End, X-Nebula-Throttled, X-Nebula-Complete"
+  );
+}
+async function handleHlsRoutes(req, res) {
+  const rawUrl = req.url || "";
+  if (!rawUrl.startsWith("/api/hls/")) return false;
+  setCorsHeaders(res);
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  const url = new URL(rawUrl, `http://${req.headers.host || "localhost:3000"}`);
+  const pathname = url.pathname;
+  if (pathname === "/api/hls/playlist.m3u8") {
+    const fileId = url.searchParams.get("fileId") || "";
+    const audioIndex = Math.max(0, parseInt(url.searchParams.get("audioIndex") || "0", 10) || 0);
+    const startTime = Math.max(0, Math.floor(parseFloat(url.searchParams.get("startTime") || "0") || 0));
+    const existingSessionId = url.searchParams.get("session") || "";
+    const token = await getOrRefreshToken(req, url.searchParams.get("token"));
+    if (!fileId || !token) {
+      res.statusCode = 400;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Missing required fileId or token" }));
+      return true;
+    }
+    let session = null;
+    if (existingSessionId && sessions.has(existingSessionId)) {
+      const candidate = sessions.get(existingSessionId);
+      if (candidate.fileId === fileId && candidate.audioIndex === audioIndex && !candidate.isKilled) {
+        session = candidate;
+        session.token = token;
+      }
+    }
+    if (!session) {
+      session = findReusableSession(fileId, audioIndex, startTime);
+      if (session) {
+        session.token = token;
+      }
+    }
+    if (!session) {
+      const meta = await probeCodecQuick(fileId, audioIndex, token);
+      const safeFile = sanitizeId(fileId);
+      const runId = crypto.randomBytes(4).toString("hex");
+      const sessionId = `${safeFile}_a${audioIndex}_s${startTime}_${runId}`;
+      const dir = path2.join(HLS_CACHE_ROOT, sessionId);
+      session = {
+        id: sessionId,
+        fileId,
+        audioIndex,
+        startTime,
+        dir,
+        playlistPath: path2.join(dir, "stream.m3u8"),
+        process: null,
+        throttleTimer: null,
+        token,
+        isThrottled: false,
+        isComplete: false,
+        isKilled: false,
+        hasRetriedAuth: false,
+        error: null,
+        stderrTail: "",
+        segmentCount: 0,
+        cachedDuration: 0,
+        highestRequestedSeg: 0,
+        clientTime: startTime,
+        lastHeartbeatAt: Date.now(),
+        lastAccess: Date.now(),
+        createdAt: Date.now(),
+        totalBytes: 0,
+        hasVideoHevc: (meta.videoCodec || "").toLowerCase() === "hevc",
+        audioCodec: meta.audioCodec,
+        audioChannels: meta.audioChannels
+      };
+      supersedeOldSessions(fileId, audioIndex, sessionId);
+      sessions.set(sessionId, session);
+      spawnFfmpegWorker(session, req);
+    }
+    session.lastAccess = Date.now();
+    evaluateThrottle(session);
+    const ready = await waitForFirstSegment(session, FIRST_SEGMENT_TIMEOUT_MS, req);
+    if (!ready) {
+      if (!res.headersSent) {
+        res.statusCode = session.error ? 502 : 504;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: session.error || "Timed out waiting for initial HLS segment from Google Drive"
+          })
+        );
+      }
+      return true;
+    }
+    const parsed = parseEventPlaylist(session.playlistPath);
+    const rewritten = rewritePlaylist(parsed.raw, session.id);
+    const cachedEnd = session.startTime + parsed.cachedDuration;
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("X-Nebula-Session", session.id);
+    res.setHeader("X-Nebula-Start-Time", session.startTime.toString());
+    res.setHeader("X-Nebula-Cached-End", cachedEnd.toFixed(2));
+    res.setHeader("X-Nebula-Throttled", session.isThrottled ? "1" : "0");
+    res.setHeader("X-Nebula-Complete", session.isComplete ? "1" : "0");
+    res.end(rewritten);
+    return true;
+  }
+  if (pathname === "/api/hls/segment") {
+    const sessionId = url.searchParams.get("session") || "";
+    const file = url.searchParams.get("file") || "";
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId) || !isSafeFilename(file)) {
+      res.statusCode = 400;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("Invalid session or filename");
+      return true;
+    }
+    const session = sessions.get(sessionId);
+    if (!session) {
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("HLS session not found or expired");
+      return true;
+    }
+    session.lastAccess = Date.now();
+    const segMatch = file.match(/^seg_(\d+)\.m4s$/);
+    if (segMatch) {
+      const segIdx = parseInt(segMatch[1], 10);
+      if (segIdx > session.highestRequestedSeg) {
+        session.highestRequestedSeg = segIdx;
+      }
+      evaluateThrottle(session);
+    }
+    const filePath = path2.join(session.dir, file);
+    if (!fs2.existsSync(filePath)) {
+      const ready = await waitForFile(filePath, session, SEGMENT_WAIT_TIMEOUT_MS, req);
+      if (!ready || !fs2.existsSync(filePath)) {
+        if (!res.headersSent) {
+          res.statusCode = session.isComplete ? 404 : 504;
+          res.setHeader("Content-Type", "text/plain");
+          res.end("Segment unavailable");
+        }
+        return true;
+      }
+    }
+    try {
+      const stat = fs2.statSync(filePath);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "video/mp4");
+      res.setHeader("Content-Length", stat.size);
+      res.setHeader("Cache-Control", "public, max-age=86400, immutable");
+      res.setHeader("X-Nebula-Session", session.id);
+      res.setHeader("X-Nebula-Cached-End", (session.startTime + session.cachedDuration).toFixed(2));
+      if (req.method === "HEAD") {
+        res.end();
+        return true;
+      }
+      const stream = fs2.createReadStream(filePath);
+      stream.on("error", () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on("close", () => stream.destroy());
+      stream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.end("Failed to read segment");
+      }
+    }
+    return true;
+  }
+  if (pathname === "/api/hls/status") {
+    const sessionId = url.searchParams.get("session") || "";
+    const currentTimeParam = url.searchParams.get("currentTime");
+    const session = sessions.get(sessionId);
+    if (!session) {
+      res.statusCode = 404;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Session not found" }));
+      return true;
+    }
+    session.lastAccess = Date.now();
+    if (currentTimeParam !== null && currentTimeParam !== "") {
+      const ct = parseFloat(currentTimeParam);
+      if (!isNaN(ct) && ct >= 0) {
+        session.clientTime = ct;
+        session.lastHeartbeatAt = Date.now();
+      }
+    }
+    evaluateThrottle(session);
+    const cachedEnd = session.startTime + session.cachedDuration;
+    const bufferedAhead = Math.max(0, cachedEnd - session.clientTime);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(
+      JSON.stringify({
+        sessionId: session.id,
+        startTime: session.startTime,
+        cachedEnd,
+        cachedDuration: session.cachedDuration,
+        bufferedAhead,
+        segmentCount: session.segmentCount,
+        isComplete: session.isComplete,
+        isThrottled: session.isThrottled,
+        error: session.error
+      })
+    );
+    return true;
+  }
+  if (pathname === "/api/hls/stop") {
+    const sessionId = url.searchParams.get("session") || "";
+    const session = sessions.get(sessionId);
+    if (session) {
+      destroySession(session);
+    }
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: true }));
+    return true;
+  }
+  res.statusCode = 404;
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify({ error: "Unknown HLS endpoint" }));
+  return true;
+}
+
 // server.ts
 function getLocalNetworkIp() {
   try {
@@ -344,12 +1098,12 @@ function getLocalNetworkIp() {
   }
 }
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path2.dirname(__filename);
+var __dirname = path3.dirname(__filename);
 var trackMetadataCache = /* @__PURE__ */ new Map();
-var metaCacheDir = path2.resolve(".cache", "metadata");
-if (!fs2.existsSync(metaCacheDir)) {
+var metaCacheDir = path3.resolve(".cache", "metadata");
+if (!fs3.existsSync(metaCacheDir)) {
   try {
-    fs2.mkdirSync(metaCacheDir, { recursive: true });
+    fs3.mkdirSync(metaCacheDir, { recursive: true });
   } catch (e) {
   }
 }
@@ -380,10 +1134,10 @@ function getAudioTrackCodec(fileId, audioIndex) {
   if (cached?.audioTracks && cached.audioTracks[audioIndex]) {
     return cached.audioTracks[audioIndex].codec;
   }
-  const metaCacheFile = path2.join(metaCacheDir, `${fileId}.json`);
-  if (fs2.existsSync(metaCacheFile)) {
+  const metaCacheFile = path3.join(metaCacheDir, `${fileId}.json`);
+  if (fs3.existsSync(metaCacheFile)) {
     try {
-      const fileData = JSON.parse(fs2.readFileSync(metaCacheFile, "utf8"));
+      const fileData = JSON.parse(fs3.readFileSync(metaCacheFile, "utf8"));
       if (fileData.audioTracks && fileData.audioTracks[audioIndex]) {
         return fileData.audioTracks[audioIndex].codec;
       }
@@ -404,6 +1158,10 @@ var handler = async (req, res, next) => {
   }
   if (rawUrl.startsWith("/api/auth/")) {
     const handled = await handleAuthRoutes(req, res);
+    if (handled) return;
+  }
+  if (rawUrl.startsWith("/api/hls/")) {
+    const handled = await handleHlsRoutes(req, res);
     if (handled) return;
   }
   if (rawUrl.startsWith("/api/config") || rawUrl.startsWith("/api/network")) {
@@ -451,10 +1209,10 @@ var handler = async (req, res, next) => {
         }));
         return;
       }
-      const metaCacheFile = path2.join(metaCacheDir, `${fileId}.json`);
-      if (fs2.existsSync(metaCacheFile)) {
+      const metaCacheFile = path3.join(metaCacheDir, `${fileId}.json`);
+      if (fs3.existsSync(metaCacheFile)) {
         try {
-          const diskContent = fs2.readFileSync(metaCacheFile, "utf-8");
+          const diskContent = fs3.readFileSync(metaCacheFile, "utf-8");
           const parsed = JSON.parse(diskContent);
           if (parsed && (parsed.audioTracks || parsed.duration > 0)) {
             trackMetadataCache.set(fileId, {
@@ -476,7 +1234,7 @@ var handler = async (req, res, next) => {
       const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
-      execFile(
+      execFile2(
         "ffprobe",
         [
           "-headers",
@@ -518,6 +1276,7 @@ var handler = async (req, res, next) => {
               const formatTagDur = parseDuration(format.tags?.DURATION) || parseDuration(format.tags?.duration);
               if (formatTagDur > probedDuration) probedDuration = formatTagDur;
             }
+            const videoStream = streams.find((s) => s.codec_type === "video");
             const audioStreams = streams.filter((s) => s.codec_type === "audio");
             const subtitleStreams = streams.filter((s) => s.codec_type === "subtitle");
             const audioTracks = audioStreams.map((s, idx) => {
@@ -551,10 +1310,11 @@ var handler = async (req, res, next) => {
             const metaPayload = {
               audioTracks,
               subtitleTracks,
-              duration: probedDuration
+              duration: probedDuration,
+              videoCodec: videoStream?.codec_name || void 0
             };
             trackMetadataCache.set(fileId, { ...metaPayload, timestamp: Date.now() });
-            fs2.writeFile(metaCacheFile, JSON.stringify(metaPayload), () => {
+            fs3.writeFile(metaCacheFile, JSON.stringify(metaPayload), () => {
             });
             res.statusCode = 200;
             res.setHeader("Content-Type", "application/json");
@@ -598,17 +1358,17 @@ var handler = async (req, res, next) => {
         res.end("WEBVTT\n\n00:00:01.000 --> 00:00:10.000\n[PGS/Bitmap Subtitle: Please choose a text subtitle track or upload .srt]\n\n");
         return;
       }
-      const cacheDir = path2.resolve(".cache", "subtitles");
-      if (!fs2.existsSync(cacheDir)) {
+      const cacheDir = path3.resolve(".cache", "subtitles");
+      if (!fs3.existsSync(cacheDir)) {
         try {
-          fs2.mkdirSync(cacheDir, { recursive: true });
+          fs3.mkdirSync(cacheDir, { recursive: true });
         } catch {
         }
       }
-      const cacheFile = path2.join(cacheDir, `${fileId}_${streamIndex}.vtt`);
-      if (fs2.existsSync(cacheFile) && fs2.statSync(cacheFile).size > 30) {
+      const cacheFile = path3.join(cacheDir, `${fileId}_${streamIndex}.vtt`);
+      if (fs3.existsSync(cacheFile) && fs3.statSync(cacheFile).size > 30) {
         try {
-          const cached = fs2.readFileSync(cacheFile);
+          const cached = fs3.readFileSync(cacheFile);
           if (isValidWebVtt(cached)) {
             res.statusCode = 200;
             res.setHeader("Content-Type", "text/vtt; charset=utf-8");
@@ -618,7 +1378,7 @@ var handler = async (req, res, next) => {
             res.end(cached);
             return;
           }
-          fs2.unlinkSync(cacheFile);
+          fs3.unlinkSync(cacheFile);
         } catch {
         }
       }
@@ -655,7 +1415,7 @@ var handler = async (req, res, next) => {
         "webvtt",
         "pipe:1"
       ];
-      const ffmpeg = spawn("ffmpeg", ffmpegArgs);
+      const ffmpeg = spawn2("ffmpeg", ffmpegArgs);
       const chunks = [];
       ffmpeg.stdout.on("data", (c) => {
         chunks.push(c);
@@ -674,8 +1434,8 @@ var handler = async (req, res, next) => {
         if (code === 0 && isValidWebVtt(fullData)) {
           const tempFile = `${cacheFile}.tmp.${Date.now()}`;
           try {
-            fs2.writeFileSync(tempFile, fullData);
-            fs2.renameSync(tempFile, cacheFile);
+            fs3.writeFileSync(tempFile, fullData);
+            fs3.renameSync(tempFile, cacheFile);
           } catch (e) {
             console.warn("[subtitle cache write error]", e);
           }
@@ -724,17 +1484,17 @@ var handler = async (req, res, next) => {
         res.end("Missing fileId");
         return;
       }
-      const cacheDir = path2.resolve(".cache", "thumbnails");
-      if (!fs2.existsSync(cacheDir)) {
-        fs2.mkdirSync(cacheDir, { recursive: true });
+      const cacheDir = path3.resolve(".cache", "thumbnails");
+      if (!fs3.existsSync(cacheDir)) {
+        fs3.mkdirSync(cacheDir, { recursive: true });
       }
-      const cacheFile = path2.join(cacheDir, `${fileId}.jpg`);
-      if (fs2.existsSync(cacheFile) && fs2.statSync(cacheFile).size > 500) {
+      const cacheFile = path3.join(cacheDir, `${fileId}.jpg`);
+      if (fs3.existsSync(cacheFile) && fs3.statSync(cacheFile).size > 500) {
         res.statusCode = 200;
         res.setHeader("Content-Type", "image/jpeg");
         res.setHeader("Cache-Control", "public, max-age=86400");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        fs2.createReadStream(cacheFile).pipe(res);
+        fs3.createReadStream(cacheFile).pipe(res);
         return;
       }
       if (googleThumbnailUrl && googleThumbnailUrl.startsWith("http")) {
@@ -745,7 +1505,7 @@ var handler = async (req, res, next) => {
           if (gRes.ok) {
             const buffer = Buffer.from(await gRes.arrayBuffer());
             if (buffer.length > 500) {
-              fs2.writeFileSync(cacheFile, buffer);
+              fs3.writeFileSync(cacheFile, buffer);
               res.statusCode = 200;
               res.setHeader("Content-Type", gRes.headers.get("content-type") || "image/jpeg");
               res.setHeader("Cache-Control", "public, max-age=86400");
@@ -765,7 +1525,7 @@ var handler = async (req, res, next) => {
       const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
-      const ffmpeg = spawn("ffmpeg", [
+      const ffmpeg = spawn2("ffmpeg", [
         "-ss",
         "00:00:10",
         "-headers",
@@ -789,7 +1549,7 @@ var handler = async (req, res, next) => {
       ffmpeg.on("close", (code) => {
         if (code === 0 && chunks.length > 0) {
           const imgBuffer = Buffer.concat(chunks);
-          fs2.writeFile(cacheFile, imgBuffer, () => {
+          fs3.writeFile(cacheFile, imgBuffer, () => {
           });
           if (!res.headersSent) {
             res.statusCode = 200;
@@ -799,7 +1559,7 @@ var handler = async (req, res, next) => {
             res.end(imgBuffer);
           }
         } else {
-          const retryFfmpeg = spawn("ffmpeg", [
+          const retryFfmpeg = spawn2("ffmpeg", [
             "-ss",
             "00:00:01",
             "-headers",
@@ -823,7 +1583,7 @@ var handler = async (req, res, next) => {
           retryFfmpeg.on("close", (rCode) => {
             if (rCode === 0 && retryChunks.length > 0) {
               const img = Buffer.concat(retryChunks);
-              fs2.writeFile(cacheFile, img, () => {
+              fs3.writeFile(cacheFile, img, () => {
               });
               if (!res.headersSent) {
                 res.statusCode = 200;
@@ -946,7 +1706,7 @@ var handler = async (req, res, next) => {
         "1",
         "pipe:1"
       ];
-      const ffmpeg = spawn("ffmpeg", ffmpegArgs);
+      const ffmpeg = spawn2("ffmpeg", ffmpegArgs);
       ffmpeg.stdout.pipe(res);
       ffmpeg.stderr.on("data", (d) => {
         const s = d.toString();
@@ -1070,24 +1830,26 @@ var MIME_TYPES = {
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
   ".mp4": "video/mp4",
+  ".m4s": "video/mp4",
+  ".m3u8": "application/vnd.apple.mpegurl",
   ".webm": "video/webm"
 };
 function serveStatic(req, res) {
-  const distDir = path2.resolve(__dirname, "dist");
+  const distDir = path3.resolve(__dirname, "dist");
   let pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
   if (pathname === "/" || pathname === "") pathname = "/index.html";
-  let filePath = path2.join(distDir, pathname);
-  if (!fs2.existsSync(filePath) || fs2.statSync(filePath).isDirectory()) {
-    filePath = path2.join(distDir, "index.html");
+  let filePath = path3.join(distDir, pathname);
+  if (!fs3.existsSync(filePath) || fs3.statSync(filePath).isDirectory()) {
+    filePath = path3.join(distDir, "index.html");
   }
-  if (!fs2.existsSync(filePath)) {
+  if (!fs3.existsSync(filePath)) {
     res.statusCode = 404;
     res.end("Not Found. Please run `npm run build` first.");
     return;
   }
   if (filePath.endsWith("index.html")) {
     try {
-      let html = fs2.readFileSync(filePath, "utf-8");
+      let html = fs3.readFileSync(filePath, "utf-8");
       const clientId = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || "";
       const apiKey = process.env.GOOGLE_API_KEY || process.env.VITE_GOOGLE_API_KEY || "";
       const configScript = `
@@ -1110,11 +1872,11 @@ function serveStatic(req, res) {
     } catch (e) {
     }
   }
-  const ext = path2.extname(filePath).toLowerCase();
+  const ext = path3.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
   res.statusCode = 200;
   res.setHeader("Content-Type", contentType);
-  fs2.createReadStream(filePath).pipe(res);
+  fs3.createReadStream(filePath).pipe(res);
 }
 var PORT = parseInt(process.env.PORT || "3000", 10);
 var HOST = "0.0.0.0";

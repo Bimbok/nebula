@@ -12,6 +12,7 @@ import {
   getOrRefreshToken,
   handleGoogleDrive401,
 } from './authManager';
+import { handleHlsRoutes } from './hlsManager';
 
 function getLocalNetworkIp(): string {
   try {
@@ -112,6 +113,14 @@ const handler = async (req: any, res: any, next: any) => {
     // -------------------------------------------------------------
     if (rawUrl.startsWith('/api/auth/')) {
       const handled = await handleAuthRoutes(req, res);
+      if (handled) return;
+    }
+
+    // -------------------------------------------------------------
+    // HLS Adaptive Segment Routes (/api/hls/playlist.m3u8, /api/hls/segment, /api/hls/status, /api/hls/stop)
+    // -------------------------------------------------------------
+    if (rawUrl.startsWith('/api/hls/')) {
+      const handled = await handleHlsRoutes(req, res);
       if (handled) return;
     }
 
@@ -249,6 +258,7 @@ const handler = async (req: any, res: any, next: any) => {
                 if (formatTagDur > probedDuration) probedDuration = formatTagDur;
               }
 
+              const videoStream = streams.find((s: any) => s.codec_type === 'video');
               const audioStreams = streams.filter((s: any) => s.codec_type === 'audio');
               const subtitleStreams = streams.filter((s: any) => s.codec_type === 'subtitle');
 
@@ -286,6 +296,7 @@ const handler = async (req: any, res: any, next: any) => {
                 audioTracks,
                 subtitleTracks,
                 duration: probedDuration,
+                videoCodec: videoStream?.codec_name || undefined,
               };
 
               // Cache in memory and persist on disk
@@ -832,6 +843,8 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
   '.mp4': 'video/mp4',
+  '.m4s': 'video/mp4',
+  '.m3u8': 'application/vnd.apple.mpegurl',
   '.webm': 'video/webm',
 };
 

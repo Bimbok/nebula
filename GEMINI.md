@@ -22,8 +22,9 @@ The application combines a modern client-side React SPA with an integrated strea
 Google Drive API (alt=media)
          │
          ▼
-[Vite Streaming Proxy Plugin]
-   ├── /api/stream      ──► Direct HTTP Range passthrough OR FFmpeg AAC 320k Remux
+[Vite Streaming Proxy Plugin / Production server.ts]
+   ├── /api/hls/*       ──► Adaptive fMP4 HLS engine (hlsManager.ts), 6-min disk cache + throttler
+   ├── /api/stream      ──► Direct HTTP Range passthrough for VLC/MPV & non-MSE fallback
    ├── /api/tracks      ──► ffprobe metadata inspection & duration extraction
    ├── /api/subtitles   ──► FFmpeg WebVTT extraction with stream caching
    └── /api/thumbnail   ──► FFmpeg frame grabber fallback
@@ -41,7 +42,22 @@ Google Drive API (alt=media)
 
 ## 3. Endpoints & Media Streaming Engine
 
-### A. `/api/stream`
+### A. `/api/hls/*` (Primary Web Playback Engine — `hlsManager.ts`)
+* **Adaptive fMP4 HLS Segmentation (Jellyfin-inspired):**
+  * `/api/hls/playlist.m3u8`: Spawns/reuses an FFmpeg worker writing 3-second independent fMP4 segments (`-hls_playlist_type event -hls_flags independent_segments+temp_file`) with atomic temp-file writes so partial segments are never served.
+  * `/api/hls/segment`: Serves `init.mp4` and `seg_XXXXX.m4s` with `Content-Length` and `Cache-Control: public, max-age=86400, immutable` (strict path-traversal validation).
+  * `/api/hls/status`: Heartbeat reporting client playhead time to the server throttler and returning `cachedEnd` / `bufferedAhead` for the player progress bar.
+  * `/api/hls/stop`: Cleanly stops the active FFmpeg worker (`SIGCONT` then `SIGKILL`) when closing the player.
+* **Lookahead Window & Throttler:**
+  * Server caches up to **6 minutes ahead** (`LOOKAHEAD_SECONDS = 360`) on disk in `.cache/hls/` (2 GB LRU cap, 10-minute idle worker kill, 2-hour segment retention).
+  * Sends `SIGSTOP` once the buffer exceeds 6 minutes ahead of playback, and `SIGCONT` automatically when ahead buffer drops below 4.5 minutes.
+  * Frontend `hls.js` engine maintains a **5-minute forward RAM buffer** (`maxBufferLength: 300`, `maxBufferSize: 250MB`) and **2-minute back buffer** (`backBufferLength: 120`), with native Safari HLS fallback.
+* **Smart Auto-Codec & Self-Healing:**
+  * Video passthrough (`-c:v copy`, adding `-tag:v hvc1` for HEVC compatibility).
+  * Direct audio passthrough (`-c:a copy`) for `aac`/`mp3`/`flac`/`opus`; transparent AAC transcode (`128k` mono, `192k` stereo, `320k` surround) for `eac3`/`ac3`/`dts`/`truehd`.
+  * Automatic 401 token refresh and single transparent worker retry via `handleGoogleDrive401`.
+
+### B. `/api/stream`
 * **Smart Auto-Codec Audio Engine:**
   * **Direct Bitstream Passthrough (Zero Processing):**
     * For tracks using natively playable browser codecs (`aac`, `opus`, `flac`, `mp3`, `vorbis`), audio is directly passed packet-by-packet (`-c:a copy`) with **0% CPU overhead, 0ms latency, and untouched original fidelity**.
