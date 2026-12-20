@@ -231,11 +231,3 @@ export const fetchVideosPage = async (
     throw error;
   }
 };
-
-/**
- * Backward compatible helper to fetch the initial batch of videos
- */
-export const listVideos = async (): Promise<GoogleDriveFile[]> => {
-  const result = await fetchVideosPage(undefined, 48);
-  return result.videos;
-};

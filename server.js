@@ -1,11 +1,15 @@
 // server.ts
 import http from "node:http";
+import fs4 from "node:fs";
+import path4 from "node:path";
+import { fileURLToPath } from "node:url";
+
+// mediaProxy.ts
 import fs3 from "node:fs";
 import path3 from "node:path";
-import { fileURLToPath } from "node:url";
+import os from "node:os";
 import { spawn as spawn2, execFile as execFile2 } from "node:child_process";
 import { Readable } from "node:stream";
-import os from "node:os";
 
 // authManager.ts
 import fs from "node:fs";
@@ -1210,7 +1214,7 @@ async function handleHlsRoutes(req, res) {
   return true;
 }
 
-// server.ts
+// mediaProxy.ts
 function getLocalNetworkIp() {
   try {
     const interfaces = os.networkInterfaces();
@@ -1234,23 +1238,21 @@ function getLocalNetworkIp() {
     return "127.0.0.1";
   }
 }
-var __filename = fileURLToPath(import.meta.url);
-var __dirname = path3.dirname(__filename);
 var trackMetadataCache = /* @__PURE__ */ new Map();
 var metaCacheDir = path3.resolve(".cache", "metadata");
 if (!fs3.existsSync(metaCacheDir)) {
   try {
     fs3.mkdirSync(metaCacheDir, { recursive: true });
-  } catch (e) {
+  } catch {
   }
 }
 function parseDuration(val) {
   if (!val) return 0;
   if (typeof val === "number") return isFinite(val) && !isNaN(val) ? val : 0;
   if (typeof val !== "string") return 0;
-  val = val.trim();
-  if (val.includes(":")) {
-    const parts = val.split(":");
+  const trimmed = val.trim();
+  if (trimmed.includes(":")) {
+    const parts = trimmed.split(":");
     if (parts.length === 3) {
       return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
     }
@@ -1258,7 +1260,7 @@ function parseDuration(val) {
       return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
     }
   }
-  const n = parseFloat(val);
+  const n = parseFloat(trimmed);
   return isNaN(n) ? 0 : n;
 }
 function isValidWebVtt(contents) {
@@ -1283,13 +1285,20 @@ function getAudioTrackCodec(fileId, audioIndex) {
   }
   return null;
 }
-var handler = async (req, res, next) => {
+function sendJson(res, status, payload, cacheControl) {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  if (cacheControl) res.setHeader("Cache-Control", cacheControl);
+  res.end(JSON.stringify(payload));
+}
+async function handleApiRequest(req, res, next) {
   const rawUrl = req.url || "";
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS");
     res.end();
     return;
   }
@@ -1306,20 +1315,21 @@ var handler = async (req, res, next) => {
     const hostHeader = req.headers.host || "";
     const port = hostHeader.includes(":") ? parseInt(hostHeader.split(":")[1], 10) : process.env.PORT ? parseInt(process.env.PORT, 10) : 3e3;
     const isCloud = Boolean(process.env.RENDER || process.env.VERCEL);
-    const { clientId, apiKey, clientSecret } = getOAuthCredentials();
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "application/json");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Cache-Control", "no-cache");
-    res.end(JSON.stringify({
-      GOOGLE_CLIENT_ID: clientId,
-      GOOGLE_API_KEY: apiKey,
-      hasClientSecret: Boolean(clientSecret && clientSecret.length > 0),
-      localIp,
-      port,
-      isCloud,
-      networkUrl: `http://${localIp}:${port}`
-    }));
+    const { clientId, apiKey } = getOAuthCredentials();
+    sendJson(
+      res,
+      200,
+      {
+        GOOGLE_CLIENT_ID: clientId,
+        GOOGLE_API_KEY: apiKey,
+        hasClientSecret: hasClientSecret(),
+        localIp,
+        port,
+        isCloud,
+        networkUrl: `http://${localIp}:${port}`
+      },
+      "no-cache"
+    );
     return;
   }
   if (rawUrl.startsWith("/api/tracks")) {
@@ -1328,22 +1338,17 @@ var handler = async (req, res, next) => {
       const fileId = url.searchParams.get("fileId");
       const token = await getOrRefreshToken(req, url.searchParams.get("token"));
       if (!fileId || !token) {
-        res.statusCode = 400;
-        res.setHeader("Content-Type", "application/json");
-        res.setHeader("Access-Control-Allow-Origin", "*");
-        res.end(JSON.stringify({ error: "Missing fileId or token" }));
+        sendJson(res, 400, { error: "Missing fileId or token" });
         return;
       }
       const cached = trackMetadataCache.get(fileId);
       if (cached && Date.now() - cached.timestamp < 3600 * 24 * 1e3) {
-        res.statusCode = 200;
-        res.setHeader("Content-Type", "application/json");
-        res.setHeader("Access-Control-Allow-Origin", "*");
-        res.end(JSON.stringify({
+        sendJson(res, 200, {
           audioTracks: cached.audioTracks,
           subtitleTracks: cached.subtitleTracks,
-          duration: cached.duration || 0
-        }));
+          duration: cached.duration || 0,
+          videoCodec: cached.videoCodec
+        });
         return;
       }
       const metaCacheFile = path3.join(metaCacheDir, `${fileId}.json`);
@@ -1356,6 +1361,7 @@ var handler = async (req, res, next) => {
               audioTracks: parsed.audioTracks || [],
               subtitleTracks: parsed.subtitleTracks || [],
               duration: parsed.duration || 0,
+              videoCodec: parsed.videoCodec,
               timestamp: Date.now()
             });
             res.statusCode = 200;
@@ -1392,10 +1398,7 @@ var handler = async (req, res, next) => {
         (err, stdout) => {
           if (err || !stdout) {
             console.warn("[ffprobe] Could not probe streams:", err?.message);
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/json");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.end(JSON.stringify({ audioTracks: [], subtitleTracks: [], duration: 0 }));
+            sendJson(res, 200, { audioTracks: [], subtitleTracks: [], duration: 0 });
             return;
           }
           try {
@@ -1453,24 +1456,15 @@ var handler = async (req, res, next) => {
             trackMetadataCache.set(fileId, { ...metaPayload, timestamp: Date.now() });
             fs3.writeFile(metaCacheFile, JSON.stringify(metaPayload), () => {
             });
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/json");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.end(JSON.stringify(metaPayload));
+            sendJson(res, 200, metaPayload);
           } catch (parseErr) {
             console.error("[ffprobe parse error]:", parseErr);
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "application/json");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.end(JSON.stringify({ audioTracks: [], subtitleTracks: [], duration: 0 }));
+            sendJson(res, 200, { audioTracks: [], subtitleTracks: [], duration: 0 });
           }
         }
       );
     } catch (err) {
-      res.statusCode = 500;
-      res.setHeader("Content-Type", "application/json");
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 500, { error: err.message });
     }
     return;
   }
@@ -1527,7 +1521,7 @@ var handler = async (req, res, next) => {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Transfer-Encoding", "chunked");
-      const ffmpegArgs = [
+      const ffmpeg = spawn2("ffmpeg", [
         "-loglevel",
         "error",
         "-reconnect",
@@ -1551,8 +1545,7 @@ var handler = async (req, res, next) => {
         "-f",
         "webvtt",
         "pipe:1"
-      ];
-      const ffmpeg = spawn2("ffmpeg", ffmpegArgs);
+      ]);
       const chunks = [];
       ffmpeg.stdout.on("data", (c) => {
         chunks.push(c);
@@ -1598,8 +1591,8 @@ var handler = async (req, res, next) => {
           }
         }
       };
-      req.on("aborted", stopSubtitleExtraction);
-    } catch (err) {
+      res.on("close", stopSubtitleExtraction);
+    } catch {
       if (!res.headersSent) {
         res.statusCode = 500;
         res.setHeader("Content-Type", "text/vtt");
@@ -1651,7 +1644,7 @@ var handler = async (req, res, next) => {
               return;
             }
           }
-        } catch (e) {
+        } catch {
         }
       }
       if (!token) {
@@ -1662,85 +1655,57 @@ var handler = async (req, res, next) => {
       const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
-      const ffmpeg = spawn2("ffmpeg", [
-        "-ss",
-        "00:00:10",
-        "-headers",
-        headersParam,
-        "-i",
-        driveUrl,
-        "-vframes",
-        "1",
-        "-vf",
-        "scale=640:-1",
-        "-q:v",
-        "3",
-        "-f",
-        "image2",
-        "-c:v",
-        "mjpeg",
-        "pipe:1"
-      ]);
-      const chunks = [];
-      ffmpeg.stdout.on("data", (c) => chunks.push(c));
-      ffmpeg.on("close", (code) => {
-        if (code === 0 && chunks.length > 0) {
-          const imgBuffer = Buffer.concat(chunks);
-          fs3.writeFile(cacheFile, imgBuffer, () => {
-          });
-          if (!res.headersSent) {
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "image/jpeg");
-            res.setHeader("Cache-Control", "public, max-age=86400");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.end(imgBuffer);
-          }
-        } else {
-          const retryFfmpeg = spawn2("ffmpeg", [
-            "-ss",
-            "00:00:01",
-            "-headers",
-            headersParam,
-            "-i",
-            driveUrl,
-            "-vframes",
-            "1",
-            "-vf",
-            "scale=640:-1",
-            "-q:v",
-            "3",
-            "-f",
-            "image2",
-            "-c:v",
-            "mjpeg",
-            "pipe:1"
-          ]);
-          const retryChunks = [];
-          retryFfmpeg.stdout.on("data", (c) => retryChunks.push(c));
-          retryFfmpeg.on("close", (rCode) => {
-            if (rCode === 0 && retryChunks.length > 0) {
-              const img = Buffer.concat(retryChunks);
-              fs3.writeFile(cacheFile, img, () => {
-              });
-              if (!res.headersSent) {
-                res.statusCode = 200;
-                res.setHeader("Content-Type", "image/jpeg");
-                res.setHeader("Cache-Control", "public, max-age=86400");
-                res.setHeader("Access-Control-Allow-Origin", "*");
-                res.end(img);
-              }
-            } else if (!res.headersSent) {
-              res.statusCode = 404;
-              res.end("Thumbnail unavailable");
+      const captureFrame = (seekAt, onFail) => {
+        const ffmpeg = spawn2("ffmpeg", [
+          "-ss",
+          seekAt,
+          "-headers",
+          headersParam,
+          "-i",
+          driveUrl,
+          "-vframes",
+          "1",
+          "-vf",
+          "scale=640:-1",
+          "-q:v",
+          "3",
+          "-f",
+          "image2",
+          "-c:v",
+          "mjpeg",
+          "pipe:1"
+        ]);
+        const chunks = [];
+        ffmpeg.stdout.on("data", (c) => chunks.push(c));
+        ffmpeg.on("close", (code) => {
+          if (code === 0 && chunks.length > 0) {
+            const img = Buffer.concat(chunks);
+            fs3.writeFile(cacheFile, img, () => {
+            });
+            if (!res.headersSent) {
+              res.statusCode = 200;
+              res.setHeader("Content-Type", "image/jpeg");
+              res.setHeader("Cache-Control", "public, max-age=86400");
+              res.setHeader("Access-Control-Allow-Origin", "*");
+              res.end(img);
             }
-          });
-        }
-      });
-      const stopThumbnail = () => {
-        if (!res.writableEnded) ffmpeg.kill("SIGKILL");
+          } else {
+            onFail();
+          }
+        });
+        const stopThumbnail = () => {
+          if (!res.writableEnded) ffmpeg.kill("SIGKILL");
+        };
+        res.on("close", stopThumbnail);
       };
-      req.on("aborted", stopThumbnail);
-      res.on("close", stopThumbnail);
+      captureFrame("00:00:10", () => {
+        captureFrame("00:00:01", () => {
+          if (!res.headersSent) {
+            res.statusCode = 404;
+            res.end("Thumbnail unavailable");
+          }
+        });
+      });
     } catch (err) {
       if (!res.headersSent) {
         res.statusCode = 500;
@@ -1762,10 +1727,7 @@ var handler = async (req, res, next) => {
     const startTimeStr = url.searchParams.get("startTime");
     let token = await getOrRefreshToken(req, url.searchParams.get("token"));
     if (!fileId || !token) {
-      res.statusCode = 400;
-      res.setHeader("Content-Type", "application/json");
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.end(JSON.stringify({ error: "Missing required fileId or token" }));
+      sendJson(res, 400, { error: "Missing required fileId or token" });
       return;
     }
     const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
@@ -1798,7 +1760,7 @@ var handler = async (req, res, next) => {
         }
       }
       const audioArgs = isPlayable ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "320k"];
-      const ffmpegArgs = [
+      const ffmpeg = spawn2("ffmpeg", [
         "-loglevel",
         "error",
         "-reconnect",
@@ -1842,8 +1804,7 @@ var handler = async (req, res, next) => {
         "-flush_packets",
         "1",
         "pipe:1"
-      ];
-      const ffmpeg = spawn2("ffmpeg", ffmpegArgs);
+      ]);
       ffmpeg.stdout.pipe(res);
       ffmpeg.stderr.on("data", (d) => {
         const s = d.toString();
@@ -1863,7 +1824,6 @@ var handler = async (req, res, next) => {
         }
       };
       req.on("aborted", stopRemux);
-      req.on("close", stopRemux);
       res.on("close", stopRemux);
       res.on("finish", stopRemux);
       ffmpeg.on("error", (err) => {
@@ -1876,25 +1836,15 @@ var handler = async (req, res, next) => {
       return;
     }
     const rangeHeader = req.headers.range;
-    const requestHeaders = {
-      Authorization: `Bearer ${token}`
-    };
-    if (rangeHeader) {
-      requestHeaders["Range"] = rangeHeader;
-    }
-    let driveRes = await fetch(driveUrl, {
-      method: req.method,
-      headers: requestHeaders
-    });
+    const requestHeaders = { Authorization: `Bearer ${token}` };
+    if (rangeHeader) requestHeaders["Range"] = rangeHeader;
+    let driveRes = await fetch(driveUrl, { method: req.method, headers: requestHeaders });
     if (driveRes.status === 401) {
       const freshToken = await handleGoogleDrive401(req);
       if (freshToken) {
         token = freshToken;
         requestHeaders["Authorization"] = `Bearer ${token}`;
-        driveRes = await fetch(driveUrl, {
-          method: req.method,
-          headers: requestHeaders
-        });
+        driveRes = await fetch(driveUrl, { method: req.method, headers: requestHeaders });
         res.setHeader("Set-Cookie", `gdrive_token=${encodeURIComponent(token)}; Max-Age=2592000; Path=/; SameSite=Lax`);
       }
     }
@@ -1910,8 +1860,7 @@ var handler = async (req, res, next) => {
     res.statusCode = driveRes.status;
     let contentType = driveRes.headers.get("content-type") || url.searchParams.get("mimeType") || "video/mp4";
     if (contentType === "application/octet-stream") {
-      const requestedMime = url.searchParams.get("mimeType");
-      contentType = requestedMime || "video/mp4";
+      contentType = url.searchParams.get("mimeType") || "video/mp4";
     }
     res.setHeader("Content-Type", contentType);
     res.setHeader("Accept-Ranges", "bytes");
@@ -1920,13 +1869,9 @@ var handler = async (req, res, next) => {
     res.setHeader("Access-Control-Allow-Headers", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
     const contentRange = driveRes.headers.get("content-range");
-    if (contentRange) {
-      res.setHeader("Content-Range", contentRange);
-    }
+    if (contentRange) res.setHeader("Content-Range", contentRange);
     const contentLength = driveRes.headers.get("content-length");
-    if (contentLength) {
-      res.setHeader("Content-Length", contentLength);
-    }
+    if (contentLength) res.setHeader("Content-Length", contentLength);
     if (req.method === "HEAD") {
       res.end();
       return;
@@ -1951,7 +1896,11 @@ var handler = async (req, res, next) => {
       res.end(`Stream Proxy Error: ${err.message}`);
     }
   }
-};
+}
+
+// server.ts
+var __filename = fileURLToPath(import.meta.url);
+var __dirname = path4.dirname(__filename);
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -1972,21 +1921,21 @@ var MIME_TYPES = {
   ".webm": "video/webm"
 };
 function serveStatic(req, res) {
-  const distDir = path3.resolve(__dirname, "dist");
+  const distDir = path4.resolve(__dirname, "dist");
   let pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
   if (pathname === "/" || pathname === "") pathname = "/index.html";
-  let filePath = path3.join(distDir, pathname);
-  if (!fs3.existsSync(filePath) || fs3.statSync(filePath).isDirectory()) {
-    filePath = path3.join(distDir, "index.html");
+  let filePath = path4.join(distDir, pathname);
+  if (!fs4.existsSync(filePath) || fs4.statSync(filePath).isDirectory()) {
+    filePath = path4.join(distDir, "index.html");
   }
-  if (!fs3.existsSync(filePath)) {
+  if (!fs4.existsSync(filePath)) {
     res.statusCode = 404;
     res.end("Not Found. Please run `npm run build` first.");
     return;
   }
   if (filePath.endsWith("index.html")) {
     try {
-      let html = fs3.readFileSync(filePath, "utf-8");
+      let html = fs4.readFileSync(filePath, "utf-8");
       const clientId = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || "";
       const apiKey = process.env.GOOGLE_API_KEY || process.env.VITE_GOOGLE_API_KEY || "";
       const configScript = `
@@ -2006,21 +1955,21 @@ function serveStatic(req, res) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end(html);
       return;
-    } catch (e) {
+    } catch {
     }
   }
-  const ext = path3.extname(filePath).toLowerCase();
+  const ext = path4.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
   res.statusCode = 200;
   res.setHeader("Content-Type", contentType);
-  fs3.createReadStream(filePath).pipe(res);
+  fs4.createReadStream(filePath).pipe(res);
 }
 var PORT = parseInt(process.env.PORT || "3000", 10);
 var HOST = "0.0.0.0";
 var server = http.createServer(async (req, res) => {
   if (req.url && req.url.startsWith("/api/")) {
     try {
-      await handler(req, res, () => serveStatic(req, res));
+      await handleApiRequest(req, res, () => serveStatic(req, res));
     } catch (err) {
       console.error("[API Error]", err);
       if (!res.headersSent) {

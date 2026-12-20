@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { GoogleDriveFile, GoogleDriveFolder, BreadcrumbItem } from '../types';
-import { fetchFolderContents, getFolderMetadata } from '../services/googleDriveService';
+import { fetchFolderContents } from '../services/googleDriveService';
 import VideoItem from './VideoItem';
 import Loader from './Loader';
 import MascotLogo from './MascotLogo';
