@@ -68,6 +68,14 @@ function parseDuration(val: any): number {
   return isNaN(n) ? 0 : n;
 }
 
+// File IDs come straight from query params and are used in filesystem paths —
+// strip everything outside a safe charset so "../../" style traversal is impossible.
+function safeCacheName(raw: string): string {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
 function isValidWebVtt(contents: Buffer): boolean {
   if (!contents || contents.length < 16) return false;
   const str = contents.toString('utf8', 0, Math.min(contents.length, 512));
@@ -79,7 +87,7 @@ function getAudioTrackCodec(fileId: string, audioIndex: number): string | null {
   if (cached?.audioTracks && cached.audioTracks[audioIndex]) {
     return cached.audioTracks[audioIndex].codec;
   }
-  const metaCacheFile = path.join(metaCacheDir, `${fileId}.json`);
+  const metaCacheFile = path.join(metaCacheDir, `${safeCacheName(fileId)}.json`);
   if (fs.existsSync(metaCacheFile)) {
     try {
       const fileData = JSON.parse(fs.readFileSync(metaCacheFile, 'utf8'));
@@ -165,7 +173,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
       }
 
       const cached = trackMetadataCache.get(fileId);
-      if (cached && Date.now() - cached.timestamp < 3600 * 24 * 1000) {
+      if (cached && cached.videoCodec && Date.now() - cached.timestamp < 3600 * 24 * 1000) {
         sendJson(res, 200, {
           audioTracks: cached.audioTracks,
           subtitleTracks: cached.subtitleTracks,
@@ -175,12 +183,12 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         return;
       }
 
-      const metaCacheFile = path.join(metaCacheDir, `${fileId}.json`);
+      const metaCacheFile = path.join(metaCacheDir, `${safeCacheName(fileId)}.json`);
       if (fs.existsSync(metaCacheFile)) {
         try {
           const diskContent = fs.readFileSync(metaCacheFile, 'utf-8');
           const parsed = JSON.parse(diskContent);
-          if (parsed && (parsed.audioTracks || parsed.duration > 0)) {
+          if (parsed && parsed.videoCodec && (parsed.audioTracks || parsed.duration > 0)) {
             trackMetadataCache.set(fileId, {
               audioTracks: parsed.audioTracks || [],
               subtitleTracks: parsed.subtitleTracks || [],
@@ -199,7 +207,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         }
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       execFile(
@@ -309,8 +317,9 @@ export async function handleApiRequest(req: any, res: any, next: any) {
       const streamIndex = url.searchParams.get('streamIndex');
       const isBitmap = url.searchParams.get('isBitmap') === 'true';
       const token = await getOrRefreshToken(req, url.searchParams.get('token'));
+      const streamIdx = parseInt(streamIndex || '', 10);
 
-      if (!fileId || !token || streamIndex === null) {
+      if (!fileId || !token || streamIndex === null || isNaN(streamIdx) || streamIdx < 0) {
         res.statusCode = 400;
         res.setHeader('Content-Type', 'text/plain');
         res.setHeader('Access-Control-Allow-Origin', '*');
@@ -332,7 +341,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
           fs.mkdirSync(cacheDir, { recursive: true });
         } catch {}
       }
-      const cacheFile = path.join(cacheDir, `${fileId}_${streamIndex}.vtt`);
+      const cacheFile = path.join(cacheDir, `${safeCacheName(fileId)}_${streamIdx}.vtt`);
 
       if (fs.existsSync(cacheFile) && fs.statSync(cacheFile).size > 30) {
         try {
@@ -350,7 +359,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         } catch {}
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       res.statusCode = 200;
@@ -367,7 +376,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         '-reconnect_delay_max', '2',
         '-headers', headersParam,
         '-i', driveUrl,
-        '-map', `0:${streamIndex}`,
+        '-map', `0:${streamIdx}`,
         '-vn',
         '-an',
         '-c:s', 'webvtt',
@@ -454,7 +463,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
       if (!fs.existsSync(cacheDir)) {
         fs.mkdirSync(cacheDir, { recursive: true });
       }
-      const cacheFile = path.join(cacheDir, `${fileId}.jpg`);
+      const cacheFile = path.join(cacheDir, `${safeCacheName(fileId)}.jpg`);
 
       if (fs.existsSync(cacheFile) && fs.statSync(cacheFile).size > 500) {
         res.statusCode = 200;
@@ -465,7 +474,16 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         return;
       }
 
-      if (googleThumbnailUrl && googleThumbnailUrl.startsWith('http')) {
+      // Only proxy thumbnails from Google hosts — this endpoint attaches the
+      // owner's Bearer token, so an arbitrary URL would leak credentials.
+      let isTrustedThumbUrl = false;
+      if (googleThumbnailUrl && googleThumbnailUrl.startsWith('https://')) {
+        try {
+          const thumbHost = new URL(googleThumbnailUrl).hostname.toLowerCase();
+          isTrustedThumbUrl = /(^|\.)(googleapis\.com|googleusercontent\.com|gstatic\.com|google\.com)$/.test(thumbHost);
+        } catch {}
+      }
+      if (googleThumbnailUrl && isTrustedThumbUrl) {
         try {
           const thumbHeaders: Record<string, string> = {};
           if (token) thumbHeaders['Authorization'] = `Bearer ${token}`;
@@ -491,7 +509,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         return;
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       const captureFrame = (seekAt: string, onFail: () => void) => {
@@ -566,7 +584,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
       return;
     }
 
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
 
     if (audioIndexStr !== null && audioIndexStr !== '') {
       const audioIndex = parseInt(audioIndexStr, 10) || 0;

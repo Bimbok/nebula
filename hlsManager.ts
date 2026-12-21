@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, ChildProcess } from 'node:child_process';
-import { getOrRefreshToken, handleGoogleDrive401 } from './authManager';
+import { getOrRefreshToken, handleGoogleDrive401, extractEffectiveToken } from './authManager';
 
 const HLS_CACHE_ROOT = path.resolve('.cache', 'hls');
 const META_CACHE_DIR = path.resolve('.cache', 'metadata');
@@ -54,10 +54,12 @@ export interface HlsSession {
   id: string;
   fileId: string;
   audioIndex: number;
-  startTime: number; // Anchor offset in seconds (integer)
+  startTime: number; // True content anchor in seconds (first keyframe of batch 0)
+  requestedStart: number; // The seek position the client originally asked for
   expectedDuration: number; // Total container duration from metadata (0 if unknown)
   dir: string;
   token: string;
+  sessionKey: string; // Stable per-session key so OAuth token rotation never busts segment URLs or leaks tokens
   batches: HlsBatch[];
   nextBatchIndex: number;
   monitorTimer: ReturnType<typeof setInterval> | null;
@@ -153,7 +155,7 @@ function readCachedMetadata(fileId: string, audioIndex: number): TrackMetadata {
 
 async function probeCodecQuick(fileId: string, audioIndex: number, token: string): Promise<TrackMetadata> {
   const existing = readCachedMetadata(fileId, audioIndex);
-  if (existing.audioCodec && existing.duration > 0) return existing;
+  if (existing.audioCodec && existing.videoCodec && existing.duration > 0) return existing;
 
   return new Promise((resolve) => {
     const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
@@ -175,11 +177,30 @@ async function probeCodecQuick(fileId: string, audioIndex: number, token: string
         const videoStream = streams.find((s) => s.codec_type === 'video');
         const audioStreams = streams.filter((s) => s.codec_type === 'audio');
         const audioStream = audioStreams[audioIndex];
+        const videoCodec = videoStream?.codec_name || existing.videoCodec;
+        const duration = parseDurationValue(data.format?.duration) || existing.duration;
+
+        // Backfill videoCodec into existing metadata cache so legacy entries only re-probe once
+        if (videoCodec) {
+          const safeFileId = sanitizeId(fileId);
+          const metaFile = path.join(META_CACHE_DIR, `${safeFileId}.json`);
+          if (fs.existsSync(metaFile)) {
+            try {
+              const disk = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+              if (!disk.videoCodec) {
+                disk.videoCodec = videoCodec;
+                if (!disk.duration && duration > 0) disk.duration = duration;
+                fs.writeFileSync(metaFile, JSON.stringify(disk), 'utf8');
+              }
+            } catch {}
+          }
+        }
+
         resolve({
           audioCodec: audioStream?.codec_name || existing.audioCodec,
           audioChannels: typeof audioStream?.channels === 'number' ? audioStream.channels : existing.audioChannels,
-          videoCodec: videoStream?.codec_name || existing.videoCodec,
-          duration: parseDurationValue(data.format?.duration) || existing.duration,
+          videoCodec,
+          duration,
         });
       } catch {
         resolve(existing);
@@ -200,6 +221,51 @@ function getAudioArgs(codec: string | null, channels: number | null): string[] {
     else bitrate = '320k';
   }
   return ['-c:a', 'aac', '-b:a', bitrate];
+}
+
+// Determine the source timestamp of the first keyframe at-or-before `target`.
+// With stream copy (-c:v copy) input seeking cannot start mid-GOP, so the real
+// content anchor of a batch can be up to one GOP earlier than the requested
+// seek position. Knowing the true anchor keeps the client timeline, subtitles
+// and resume points accurate instead of drifting by up to one GOP per seek.
+function probeKeyframeStart(fileId: string, token: string, target: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const headersParam = `Authorization: Bearer ${token}\r\n`;
+    const from = Math.max(0, target).toFixed(3);
+    const args = [
+      '-v', 'error',
+      '-headers', headersParam,
+      '-seekable', '1',
+      '-multiple_requests', '1',
+      '-rw_timeout', '15000000',
+      '-read_intervals', `${from}%+4`,
+      '-select_streams', 'v:0',
+      '-show_entries', 'frame=pts_time,key_frame,flags',
+      '-of', 'json',
+      driveUrl,
+    ];
+    execFile('ffprobe', args, { timeout: 12000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      try {
+        const data = JSON.parse(stdout);
+        const frames: any[] = Array.isArray(data.frames) ? data.frames : [];
+        for (const frame of frames) {
+          const isKey =
+            frame.key_frame === 1 || (typeof frame.flags === 'string' && frame.flags.includes('K'));
+          if (!isKey) continue;
+          const pts = parseDurationValue(frame.pts_time);
+          if (!isFinite(pts) || pts < 0) continue;
+          // pts_time 0 for a far seek means the probe result is not trustworthy
+          if (pts === 0 && parseFloat(from) > 0) continue;
+          return resolve(pts);
+        }
+        resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 
 function parseBatchPlaylist(batch: HlsBatch): { hasEndList: boolean } {
@@ -252,9 +318,27 @@ function refreshSessionProgress(session: HlsSession) {
   session.cachedDuration = totalDur;
 }
 
+function isAuthorizedForSession(req: any, url: URL, session?: HlsSession): boolean {
+  if (extractEffectiveToken(req, url.searchParams.get('token'))) {
+    return true;
+  }
+  const key = url.searchParams.get('k');
+  if (session && key && key.length === session.sessionKey.length) {
+    try {
+      return crypto.timingSafeEqual(Buffer.from(key), Buffer.from(session.sessionKey));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function buildMasterPlaylist(session: HlsSession): string {
   refreshSessionProgress(session);
   const encodedSession = encodeURIComponent(session.id);
+  // Segment URIs use a stable per-session key instead of the raw Google OAuth token:
+  // keeps browser HTTP cache intact across token refreshes and avoids leaking credentials.
+  const keyParam = `&k=${encodeURIComponent(session.sessionKey)}`;
 
   let maxTargetDur = HLS_SEGMENT_DURATION;
   for (const batch of session.batches) {
@@ -279,12 +363,12 @@ function buildMasterPlaylist(session: HlsSession): string {
       lines.push('#EXT-X-DISCONTINUITY');
     }
     lines.push(
-      `#EXT-X-MAP:URI="/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=init.mp4"`
+      `#EXT-X-MAP:URI="/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=init.mp4${keyParam}"`
     );
     for (const seg of batch.segments) {
       lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
       lines.push(
-        `/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=${seg.filename}`
+        `/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=${seg.filename}${keyParam}`
       );
     }
     emittedAnyBatch = true;
@@ -436,11 +520,19 @@ function spawnBatch(session: HlsSession, requestedStart: number) {
   proc.stderr?.on('data', (chunk: Buffer) => {
     const text = chunk.toString();
     batch.stderrTail = (batch.stderrTail + text).slice(-2000);
-    if (!text.includes('Discarding stream metadata') && !text.includes('clamping to max')) {
-      const trimmed = text.trim();
-      if (trimmed) {
-        console.warn(`[Nebula HLS ${session.id}/b${batchIndex}]`, trimmed);
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      // Suppress harmless MKV->fMP4 audio packet jitter and expected encoder notices
+      if (
+        trimmed.includes('Discarding stream metadata') ||
+        trimmed.includes('clamping to max') ||
+        /Packet duration:\s*-\d+\s*\/\s*dts:.*is out of range/i.test(trimmed)
+      ) {
+        continue;
       }
+      console.warn(`[Nebula HLS ${session.id}/b${batchIndex}]`, trimmed);
     }
   });
 
@@ -655,7 +747,7 @@ function findReusableSession(fileId: string, audioIndex: number, startTime: numb
       continue;
     }
     refreshSessionProgress(s);
-    if (Math.abs(s.startTime - startTime) <= 2) {
+    if (Math.abs(s.requestedStart - startTime) <= 2 || Math.abs(s.startTime - startTime) <= 2) {
       return s;
     }
   }
@@ -803,6 +895,7 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
     }
 
     let session: HlsSession | null = null;
+    let keyStartProbe: Promise<number | null> | null = null;
 
     if (existingSessionId && sessions.has(existingSessionId)) {
       const candidate = sessions.get(existingSessionId)!;
@@ -833,9 +926,11 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
         fileId,
         audioIndex,
         startTime,
+        requestedStart: startTime,
         expectedDuration: meta.duration,
         dir,
         token,
+        sessionKey: crypto.randomBytes(12).toString('hex'),
         batches: [],
         nextBatchIndex: 0,
         monitorTimer: null,
@@ -848,7 +943,9 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
         cachedDuration: 0,
         highestRequestedSeg: 0,
         clientTime: startTime,
-        lastHeartbeatAt: Date.now(),
+        // 0 = no client heartbeat received yet (getPlayheadRelative then falls
+        // back to highestRequestedSeg until the first heartbeat re-anchors it).
+        lastHeartbeatAt: 0,
         lastAccess: Date.now(),
         createdAt: Date.now(),
         totalBytes: 0,
@@ -863,6 +960,9 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
       sessions.set(sessionId, session);
       spawnBatch(session, startTime);
       startSessionMonitor(session);
+      // Runs in parallel with the first segment download; applied below before
+      // the playlist response goes out.
+      keyStartProbe = probeKeyframeStart(fileId, token, startTime);
     }
 
     session.lastAccess = Date.now();
@@ -880,6 +980,36 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
         );
       }
       return true;
+    }
+
+    // Align the session anchor with the true first keyframe while the client is
+    // already waiting. Without this, the whole client-side timeline (progress
+    // bar, subtitles, resume points) would drift by up to one GOP per seek.
+    if (keyStartProbe) {
+      let probeTimer: ReturnType<typeof setTimeout> | null = null;
+      const keyStart = await Promise.race([
+        keyStartProbe,
+        new Promise<number | null>((resolve) => {
+          probeTimer = setTimeout(() => resolve(null), 5000);
+        }),
+      ]);
+      if (probeTimer) clearTimeout(probeTimer);
+      if (
+        keyStart !== null &&
+        Number.isFinite(keyStart) &&
+        keyStart >= 0 &&
+        !session.isKilled &&
+        Math.abs(keyStart - session.startTime) > 0.25
+      ) {
+        const roundedStart = Math.round(keyStart * 1000) / 1000;
+        session.startTime = roundedStart;
+        if (!session.lastHeartbeatAt) {
+          session.clientTime = roundedStart;
+        }
+        console.log(
+          `[Nebula HLS ${session.id}] Anchored to true keyframe start ${roundedStart.toFixed(3)}s (requested ${session.requestedStart}s)`
+        );
+      }
     }
 
     const playlist = buildMasterPlaylist(session);
@@ -917,6 +1047,13 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
     }
 
     const session = sessions.get(sessionId);
+    if (!isAuthorizedForSession(req, url, session)) {
+      res.statusCode = 401;
+      res.setHeader('Content-Type', 'text/plain');
+      res.end('Unauthorized');
+      return true;
+    }
+
     if (!session) {
       res.statusCode = 404;
       res.setHeader('Content-Type', 'text/plain');
@@ -999,6 +1136,14 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
   if (pathname === '/api/hls/status') {
     const sessionId = url.searchParams.get('session') || '';
     const currentTimeParam = url.searchParams.get('currentTime');
+
+    if (!extractEffectiveToken(req, url.searchParams.get('token'))) {
+      res.statusCode = 401;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return true;
+    }
+
     const session = sessions.get(sessionId);
 
     if (!session) {
@@ -1050,6 +1195,14 @@ export async function handleHlsRoutes(req: any, res: any): Promise<boolean> {
   // -------------------------------------------------------------
   if (pathname === '/api/hls/stop') {
     const sessionId = url.searchParams.get('session') || '';
+
+    if (!extractEffectiveToken(req, url.searchParams.get('token'))) {
+      res.statusCode = 401;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return true;
+    }
+
     const session = sessions.get(sessionId);
     if (session) {
       destroySession(session);

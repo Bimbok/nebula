@@ -399,7 +399,7 @@ function readCachedMetadata(fileId, audioIndex) {
 }
 async function probeCodecQuick(fileId, audioIndex, token) {
   const existing = readCachedMetadata(fileId, audioIndex);
-  if (existing.audioCodec && existing.duration > 0) return existing;
+  if (existing.audioCodec && existing.videoCodec && existing.duration > 0) return existing;
   return new Promise((resolve) => {
     const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
     const headersParam = `Authorization: Bearer ${token}\r
@@ -425,11 +425,28 @@ async function probeCodecQuick(fileId, audioIndex, token) {
         const videoStream = streams.find((s) => s.codec_type === "video");
         const audioStreams = streams.filter((s) => s.codec_type === "audio");
         const audioStream = audioStreams[audioIndex];
+        const videoCodec = videoStream?.codec_name || existing.videoCodec;
+        const duration = parseDurationValue(data.format?.duration) || existing.duration;
+        if (videoCodec) {
+          const safeFileId = sanitizeId(fileId);
+          const metaFile = path2.join(META_CACHE_DIR, `${safeFileId}.json`);
+          if (fs2.existsSync(metaFile)) {
+            try {
+              const disk = JSON.parse(fs2.readFileSync(metaFile, "utf8"));
+              if (!disk.videoCodec) {
+                disk.videoCodec = videoCodec;
+                if (!disk.duration && duration > 0) disk.duration = duration;
+                fs2.writeFileSync(metaFile, JSON.stringify(disk), "utf8");
+              }
+            } catch {
+            }
+          }
+        }
         resolve({
           audioCodec: audioStream?.codec_name || existing.audioCodec,
           audioChannels: typeof audioStream?.channels === "number" ? audioStream.channels : existing.audioChannels,
-          videoCodec: videoStream?.codec_name || existing.videoCodec,
-          duration: parseDurationValue(data.format?.duration) || existing.duration
+          videoCodec,
+          duration
         });
       } catch {
         resolve(existing);
@@ -449,6 +466,53 @@ function getAudioArgs(codec, channels) {
     else bitrate = "320k";
   }
   return ["-c:a", "aac", "-b:a", bitrate];
+}
+function probeKeyframeStart(fileId, token, target) {
+  return new Promise((resolve) => {
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const headersParam = `Authorization: Bearer ${token}\r
+`;
+    const from = Math.max(0, target).toFixed(3);
+    const args = [
+      "-v",
+      "error",
+      "-headers",
+      headersParam,
+      "-seekable",
+      "1",
+      "-multiple_requests",
+      "1",
+      "-rw_timeout",
+      "15000000",
+      "-read_intervals",
+      `${from}%+4`,
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "frame=pts_time,key_frame,flags",
+      "-of",
+      "json",
+      driveUrl
+    ];
+    execFile("ffprobe", args, { timeout: 12e3, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      try {
+        const data = JSON.parse(stdout);
+        const frames = Array.isArray(data.frames) ? data.frames : [];
+        for (const frame of frames) {
+          const isKey = frame.key_frame === 1 || typeof frame.flags === "string" && frame.flags.includes("K");
+          if (!isKey) continue;
+          const pts = parseDurationValue(frame.pts_time);
+          if (!isFinite(pts) || pts < 0) continue;
+          if (pts === 0 && parseFloat(from) > 0) continue;
+          return resolve(pts);
+        }
+        resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 function parseBatchPlaylist(batch) {
   if (!fs2.existsSync(batch.playlistPath)) {
@@ -495,9 +559,24 @@ function refreshSessionProgress(session) {
   session.segmentCount = totalSegs;
   session.cachedDuration = totalDur;
 }
+function isAuthorizedForSession(req, url, session) {
+  if (extractEffectiveToken(req, url.searchParams.get("token"))) {
+    return true;
+  }
+  const key = url.searchParams.get("k");
+  if (session && key && key.length === session.sessionKey.length) {
+    try {
+      return crypto.timingSafeEqual(Buffer.from(key), Buffer.from(session.sessionKey));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 function buildMasterPlaylist(session) {
   refreshSessionProgress(session);
   const encodedSession = encodeURIComponent(session.id);
+  const keyParam = `&k=${encodeURIComponent(session.sessionKey)}`;
   let maxTargetDur = HLS_SEGMENT_DURATION;
   for (const batch of session.batches) {
     for (const seg of batch.segments) {
@@ -519,12 +598,12 @@ function buildMasterPlaylist(session) {
       lines.push("#EXT-X-DISCONTINUITY");
     }
     lines.push(
-      `#EXT-X-MAP:URI="/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=init.mp4"`
+      `#EXT-X-MAP:URI="/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=init.mp4${keyParam}"`
     );
     for (const seg of batch.segments) {
       lines.push(`#EXTINF:${seg.duration.toFixed(6)},`);
       lines.push(
-        `/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=${seg.filename}`
+        `/api/hls/segment?session=${encodedSession}&batch=${batch.index}&file=${seg.filename}${keyParam}`
       );
     }
     emittedAnyBatch = true;
@@ -687,11 +766,14 @@ function spawnBatch(session, requestedStart) {
   proc.stderr?.on("data", (chunk) => {
     const text = chunk.toString();
     batch.stderrTail = (batch.stderrTail + text).slice(-2e3);
-    if (!text.includes("Discarding stream metadata") && !text.includes("clamping to max")) {
-      const trimmed = text.trim();
-      if (trimmed) {
-        console.warn(`[Nebula HLS ${session.id}/b${batchIndex}]`, trimmed);
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (trimmed.includes("Discarding stream metadata") || trimmed.includes("clamping to max") || /Packet duration:\s*-\d+\s*\/\s*dts:.*is out of range/i.test(trimmed)) {
+        continue;
       }
+      console.warn(`[Nebula HLS ${session.id}/b${batchIndex}]`, trimmed);
     }
   });
   proc.on("error", (err) => {
@@ -868,7 +950,7 @@ function findReusableSession(fileId, audioIndex, startTime) {
       continue;
     }
     refreshSessionProgress(s);
-    if (Math.abs(s.startTime - startTime) <= 2) {
+    if (Math.abs(s.requestedStart - startTime) <= 2 || Math.abs(s.startTime - startTime) <= 2) {
       return s;
     }
   }
@@ -993,6 +1075,7 @@ async function handleHlsRoutes(req, res) {
       return true;
     }
     let session = null;
+    let keyStartProbe = null;
     if (existingSessionId && sessions.has(existingSessionId)) {
       const candidate = sessions.get(existingSessionId);
       if (candidate.fileId === fileId && candidate.audioIndex === audioIndex && !candidate.isKilled) {
@@ -1019,9 +1102,11 @@ async function handleHlsRoutes(req, res) {
         fileId,
         audioIndex,
         startTime,
+        requestedStart: startTime,
         expectedDuration: meta.duration,
         dir,
         token,
+        sessionKey: crypto.randomBytes(12).toString("hex"),
         batches: [],
         nextBatchIndex: 0,
         monitorTimer: null,
@@ -1034,7 +1119,9 @@ async function handleHlsRoutes(req, res) {
         cachedDuration: 0,
         highestRequestedSeg: 0,
         clientTime: startTime,
-        lastHeartbeatAt: Date.now(),
+        // 0 = no client heartbeat received yet (getPlayheadRelative then falls
+        // back to highestRequestedSeg until the first heartbeat re-anchors it).
+        lastHeartbeatAt: 0,
         lastAccess: Date.now(),
         createdAt: Date.now(),
         totalBytes: 0,
@@ -1048,6 +1135,7 @@ async function handleHlsRoutes(req, res) {
       sessions.set(sessionId, session);
       spawnBatch(session, startTime);
       startSessionMonitor(session);
+      keyStartProbe = probeKeyframeStart(fileId, token, startTime);
     }
     session.lastAccess = Date.now();
     evaluateWindow(session);
@@ -1063,6 +1151,26 @@ async function handleHlsRoutes(req, res) {
         );
       }
       return true;
+    }
+    if (keyStartProbe) {
+      let probeTimer = null;
+      const keyStart = await Promise.race([
+        keyStartProbe,
+        new Promise((resolve) => {
+          probeTimer = setTimeout(() => resolve(null), 5e3);
+        })
+      ]);
+      if (probeTimer) clearTimeout(probeTimer);
+      if (keyStart !== null && Number.isFinite(keyStart) && keyStart >= 0 && !session.isKilled && Math.abs(keyStart - session.startTime) > 0.25) {
+        const roundedStart = Math.round(keyStart * 1e3) / 1e3;
+        session.startTime = roundedStart;
+        if (!session.lastHeartbeatAt) {
+          session.clientTime = roundedStart;
+        }
+        console.log(
+          `[Nebula HLS ${session.id}] Anchored to true keyframe start ${roundedStart.toFixed(3)}s (requested ${session.requestedStart}s)`
+        );
+      }
     }
     const playlist = buildMasterPlaylist(session);
     const cachedEnd = session.startTime + session.cachedDuration;
@@ -1088,6 +1196,12 @@ async function handleHlsRoutes(req, res) {
       return true;
     }
     const session = sessions.get(sessionId);
+    if (!isAuthorizedForSession(req, url, session)) {
+      res.statusCode = 401;
+      res.setHeader("Content-Type", "text/plain");
+      res.end("Unauthorized");
+      return true;
+    }
     if (!session) {
       res.statusCode = 404;
       res.setHeader("Content-Type", "text/plain");
@@ -1157,6 +1271,12 @@ async function handleHlsRoutes(req, res) {
   if (pathname === "/api/hls/status") {
     const sessionId = url.searchParams.get("session") || "";
     const currentTimeParam = url.searchParams.get("currentTime");
+    if (!extractEffectiveToken(req, url.searchParams.get("token"))) {
+      res.statusCode = 401;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return true;
+    }
     const session = sessions.get(sessionId);
     if (!session) {
       res.statusCode = 404;
@@ -1199,6 +1319,12 @@ async function handleHlsRoutes(req, res) {
   }
   if (pathname === "/api/hls/stop") {
     const sessionId = url.searchParams.get("session") || "";
+    if (!extractEffectiveToken(req, url.searchParams.get("token"))) {
+      res.statusCode = 401;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return true;
+    }
     const session = sessions.get(sessionId);
     if (session) {
       destroySession(session);
@@ -1263,6 +1389,9 @@ function parseDuration(val) {
   const n = parseFloat(trimmed);
   return isNaN(n) ? 0 : n;
 }
+function safeCacheName(raw) {
+  return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
+}
 function isValidWebVtt(contents) {
   if (!contents || contents.length < 16) return false;
   const str = contents.toString("utf8", 0, Math.min(contents.length, 512));
@@ -1273,7 +1402,7 @@ function getAudioTrackCodec(fileId, audioIndex) {
   if (cached?.audioTracks && cached.audioTracks[audioIndex]) {
     return cached.audioTracks[audioIndex].codec;
   }
-  const metaCacheFile = path3.join(metaCacheDir, `${fileId}.json`);
+  const metaCacheFile = path3.join(metaCacheDir, `${safeCacheName(fileId)}.json`);
   if (fs3.existsSync(metaCacheFile)) {
     try {
       const fileData = JSON.parse(fs3.readFileSync(metaCacheFile, "utf8"));
@@ -1342,7 +1471,7 @@ async function handleApiRequest(req, res, next) {
         return;
       }
       const cached = trackMetadataCache.get(fileId);
-      if (cached && Date.now() - cached.timestamp < 3600 * 24 * 1e3) {
+      if (cached && cached.videoCodec && Date.now() - cached.timestamp < 3600 * 24 * 1e3) {
         sendJson(res, 200, {
           audioTracks: cached.audioTracks,
           subtitleTracks: cached.subtitleTracks,
@@ -1351,12 +1480,12 @@ async function handleApiRequest(req, res, next) {
         });
         return;
       }
-      const metaCacheFile = path3.join(metaCacheDir, `${fileId}.json`);
+      const metaCacheFile = path3.join(metaCacheDir, `${safeCacheName(fileId)}.json`);
       if (fs3.existsSync(metaCacheFile)) {
         try {
           const diskContent = fs3.readFileSync(metaCacheFile, "utf-8");
           const parsed = JSON.parse(diskContent);
-          if (parsed && (parsed.audioTracks || parsed.duration > 0)) {
+          if (parsed && parsed.videoCodec && (parsed.audioTracks || parsed.duration > 0)) {
             trackMetadataCache.set(fileId, {
               audioTracks: parsed.audioTracks || [],
               subtitleTracks: parsed.subtitleTracks || [],
@@ -1374,7 +1503,7 @@ async function handleApiRequest(req, res, next) {
           console.warn("[metadata cache read error]", diskErr);
         }
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       execFile2(
@@ -1475,7 +1604,8 @@ async function handleApiRequest(req, res, next) {
       const streamIndex = url.searchParams.get("streamIndex");
       const isBitmap = url.searchParams.get("isBitmap") === "true";
       const token = await getOrRefreshToken(req, url.searchParams.get("token"));
-      if (!fileId || !token || streamIndex === null) {
+      const streamIdx = parseInt(streamIndex || "", 10);
+      if (!fileId || !token || streamIndex === null || isNaN(streamIdx) || streamIdx < 0) {
         res.statusCode = 400;
         res.setHeader("Content-Type", "text/plain");
         res.setHeader("Access-Control-Allow-Origin", "*");
@@ -1496,7 +1626,7 @@ async function handleApiRequest(req, res, next) {
         } catch {
         }
       }
-      const cacheFile = path3.join(cacheDir, `${fileId}_${streamIndex}.vtt`);
+      const cacheFile = path3.join(cacheDir, `${safeCacheName(fileId)}_${streamIdx}.vtt`);
       if (fs3.existsSync(cacheFile) && fs3.statSync(cacheFile).size > 30) {
         try {
           const cached = fs3.readFileSync(cacheFile);
@@ -1513,7 +1643,7 @@ async function handleApiRequest(req, res, next) {
         } catch {
         }
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       res.statusCode = 200;
@@ -1537,7 +1667,7 @@ async function handleApiRequest(req, res, next) {
         "-i",
         driveUrl,
         "-map",
-        `0:${streamIndex}`,
+        `0:${streamIdx}`,
         "-vn",
         "-an",
         "-c:s",
@@ -1618,7 +1748,7 @@ async function handleApiRequest(req, res, next) {
       if (!fs3.existsSync(cacheDir)) {
         fs3.mkdirSync(cacheDir, { recursive: true });
       }
-      const cacheFile = path3.join(cacheDir, `${fileId}.jpg`);
+      const cacheFile = path3.join(cacheDir, `${safeCacheName(fileId)}.jpg`);
       if (fs3.existsSync(cacheFile) && fs3.statSync(cacheFile).size > 500) {
         res.statusCode = 200;
         res.setHeader("Content-Type", "image/jpeg");
@@ -1627,7 +1757,15 @@ async function handleApiRequest(req, res, next) {
         fs3.createReadStream(cacheFile).pipe(res);
         return;
       }
-      if (googleThumbnailUrl && googleThumbnailUrl.startsWith("http")) {
+      let isTrustedThumbUrl = false;
+      if (googleThumbnailUrl && googleThumbnailUrl.startsWith("https://")) {
+        try {
+          const thumbHost = new URL(googleThumbnailUrl).hostname.toLowerCase();
+          isTrustedThumbUrl = /(^|\.)(googleapis\.com|googleusercontent\.com|gstatic\.com|google\.com)$/.test(thumbHost);
+        } catch {
+        }
+      }
+      if (googleThumbnailUrl && isTrustedThumbUrl) {
         try {
           const thumbHeaders = {};
           if (token) thumbHeaders["Authorization"] = `Bearer ${token}`;
@@ -1652,7 +1790,7 @@ async function handleApiRequest(req, res, next) {
         res.end("Missing token for thumbnail generation");
         return;
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       const captureFrame = (seekAt, onFail) => {
@@ -1730,7 +1868,7 @@ async function handleApiRequest(req, res, next) {
       sendJson(res, 400, { error: "Missing required fileId or token" });
       return;
     }
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
     if (audioIndexStr !== null && audioIndexStr !== "") {
       const audioIndex = parseInt(audioIndexStr, 10) || 0;
       const startTime = startTimeStr ? Math.max(0, parseFloat(startTimeStr)) : 0;

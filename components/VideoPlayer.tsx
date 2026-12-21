@@ -45,8 +45,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const controlsTimeoutRef = useRef<any>(null);
-  const scrubberContainerRef = useRef<HTMLDivElement>(null);
   const subtitleAbortRef = useRef<AbortController | null>(null);
+  const customSubtitleUrlsRef = useRef<Set<string>>(new Set());
 
   const parsedMedia = useMemo(() => parseMediaTitle(video.name), [video.name]);
   const savedProgress = useMemo(() => getWatchProgress(video.id), [video.id]);
@@ -69,6 +69,10 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const [bufferedPercent, setBufferedPercent] = useState<number>(0);
   const [serverCachedPercent, setServerCachedPercent] = useState<number>(0);
   const [hlsRetryNonce, setHlsRetryNonce] = useState<number>(0);
+  // Bumped whenever a seek must establish a brand-new server-side stream
+  // session. resumeTime alone must NOT re-trigger the HLS engine because it
+  // also changes when the client adopts the server's true start anchor.
+  const [streamSeekNonce, setStreamSeekNonce] = useState<number>(0);
 
   const serverCachedEndRef = useRef<number>(initialTime);
   const knownTotalDurationRef = useRef<number>(0);
@@ -171,15 +175,29 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const handleHlsRollover = useCallback((seekSec: number) => {
     setResumeTime(seekSec);
     setCurrentTime(seekSec);
-    setHlsRetryNonce((prev) => prev + 1);
+    setStreamSeekNonce((prev) => prev + 1);
+  }, []);
+
+  // Adopt the server-reported true content anchor (X-Nebula-Start-Time).
+  // Stream-copy seeking snaps to the keyframe at-or-before the requested time,
+  // so the session's real start can be up to one GOP earlier than requested.
+  // Adoption only shifts the client time base — it never re-creates the engine.
+  const handleActualStartTime = useCallback((t: number) => {
+    setResumeTime((prev) => {
+      if (!Number.isFinite(t) || t < 0) return prev;
+      const rounded = Math.round(t * 100) / 100;
+      if (Math.abs(rounded - prev) <= 0.75) return prev;
+      return rounded;
+    });
   }, []);
 
   const { hlsRef } = useHlsPlayback({
     videoRef,
     videoId: video.id,
     selectedAudioIndex,
-    resumeTime,
+    streamSeekNonce,
     retryNonce: hlsRetryNonce,
+    resumeTime,
     hlsPlaylistUrl,
     fallbackStreamUrl: currentStreamUrl,
     knownTotalDurationRef,
@@ -191,6 +209,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     onError: setPlaybackError,
     onServerCachedPercentChange: setServerCachedPercent,
     onRollover: handleHlsRollover,
+    onActualStartTime: handleActualStartTime,
   });
 
   // Auto-dismiss resume toast
@@ -525,7 +544,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
     if (videoRef.current.paused) {
-      videoRef.current.play();
+      const playPromise = videoRef.current.play();
+      if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
       triggerSplash('play');
     } else {
       videoRef.current.pause();
@@ -649,6 +669,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         setServerCachedPercent(0);
         setResumeTime(seekSec);
         setCurrentTime(seekSec);
+        setStreamSeekNonce((prev) => prev + 1);
         setIsBuffering(true);
       }
 
@@ -679,21 +700,14 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     [resumeTime, currentTime, seekTo]
   );
 
+  // The invisible range input covers the scrubber bar, so pointer events bubble
+  // up from it to the timeline wrapper — measure against that wrapper directly.
   const handleScrubberMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!scrubberContainerRef.current || knownTotalDuration <= 0) return;
-    const rect = scrubberContainerRef.current.getBoundingClientRect();
+    if (knownTotalDuration <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
     const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     setHoverPosition(pos * 100);
     setHoverTime(pos * knownTotalDuration);
-  };
-
-  const handleScrubberClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    resetControlsTimer(true);
-    if (activeMenu) setActiveMenu(null);
-    if (!scrubberContainerRef.current || knownTotalDuration <= 0) return;
-    const rect = scrubberContainerRef.current.getBoundingClientRect();
-    const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    seekTo(pos * knownTotalDuration);
   };
 
   // Keyboard shortcuts
@@ -707,8 +721,14 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         return;
       }
 
-      const activeTag = document.activeElement?.tagName.toLowerCase();
-      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTag = activeEl?.tagName.toLowerCase();
+      if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') {
+        // Range sliders (scrubber / volume) must not swallow player hotkeys —
+        // blur them so Space and the arrow keys keep controlling playback.
+        if ((activeEl as HTMLInputElement)?.type !== 'range') return;
+        activeEl?.blur();
+      }
       const v = videoRef.current;
       if (!v) return;
 
@@ -798,6 +818,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         return;
       }
       const blobUrl = URL.createObjectURL(new Blob([vttContent], { type: 'text/vtt' }));
+      customSubtitleUrlsRef.current.add(blobUrl);
       const newTrack: SubtitleTrackInfo = {
         id: Date.now(),
         streamIndex: -1,
@@ -938,6 +959,12 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
   useEffect(() => {
     return () => {
       discordPresenceService.clearPlayback();
+      for (const url of customSubtitleUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }
+      customSubtitleUrlsRef.current.clear();
     };
   }, []);
 
@@ -957,10 +984,38 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
     setPlaybackError({ message: detail, code: mediaError?.code });
   };
 
+  // navigator.clipboard only exists in secure contexts (https / localhost).
+  // LAN streaming over plain http needs the textarea fallback below.
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
   const handleCopyLink = () => {
-    navigator.clipboard.writeText(absoluteStreamUrl);
-    setCopiedUrl(true);
-    setTimeout(() => setCopiedUrl(false), 2200);
+    void copyTextToClipboard(absoluteStreamUrl).then((ok) => {
+      if (ok) {
+        setCopiedUrl(true);
+        setTimeout(() => setCopiedUrl(false), 2200);
+      }
+    });
   };
 
   const getVideoStyle = (): React.CSSProperties => {
@@ -1252,7 +1307,6 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
         >
           <div className="bg-[#090c14]/90 sm:bg-[#090c14]/85 backdrop-blur-2xl border border-white/[0.08] rounded-2xl sm:rounded-3xl p-2 sm:px-4 sm:py-3 shadow-[0_20px_50px_rgba(0,0,0,0.85)] relative">
             <PlayerTimeline
-              scrubberContainerRef={scrubberContainerRef}
               knownTotalDuration={knownTotalDuration}
               currentTime={currentTime}
               progressPercent={progressPercent}
@@ -1262,7 +1316,6 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
               hoverPosition={hoverPosition}
               onMouseMove={handleScrubberMouseMove}
               onMouseLeave={() => setHoverTime(null)}
-              onClick={handleScrubberClick}
               onSeek={seekTo}
               onInteraction={() => resetControlsTimer(true)}
             />

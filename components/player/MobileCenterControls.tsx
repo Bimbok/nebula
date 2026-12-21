@@ -29,6 +29,8 @@ const MobileCenterControls: React.FC<MobileCenterControlsProps> = ({
         onSkipBack();
         onInteraction();
       }}
+      // Keep the canvas touch-tap detector from also toggling control visibility
+      onTouchEnd={(e) => e.stopPropagation()}
       className="pointer-events-auto w-12 h-12 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition-transform shadow-lg"
       title="Rewind 10s"
     >
@@ -41,6 +43,7 @@ const MobileCenterControls: React.FC<MobileCenterControlsProps> = ({
         onTogglePlay();
         onInteraction();
       }}
+      onTouchEnd={(e) => e.stopPropagation()}
       className="pointer-events-auto w-15 h-15 rounded-full bg-indigo-600/90 hover:bg-indigo-500 backdrop-blur-md border border-white/25 text-white flex items-center justify-center active:scale-95 transition-transform shadow-2xl"
       title={isPlaying ? 'Pause' : 'Play'}
     >
@@ -53,6 +56,7 @@ const MobileCenterControls: React.FC<MobileCenterControlsProps> = ({
         onSkipForward();
         onInteraction();
       }}
+      onTouchEnd={(e) => e.stopPropagation()}
       className="pointer-events-auto w-12 h-12 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition-transform shadow-lg"
       title="Forward 10s"
     >

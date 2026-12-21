@@ -6,8 +6,16 @@ interface UseHlsPlaybackOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoId: string;
   selectedAudioIndex: string;
-  resumeTime: number;
+  /**
+   * Bumped by the player whenever a seek must establish a brand-new server
+   * session. `resumeTime` alone must never be an attach-effect dependency:
+   * it also changes when the client adopts the server-reported true start
+   * anchor, which must not re-create the engine or the server session.
+   */
+  streamSeekNonce: number;
   retryNonce: number;
+  /** Read by the heartbeat only, never by the attach effect. */
+  resumeTime: number;
   hlsPlaylistUrl: string;
   fallbackStreamUrl: string;
   knownTotalDurationRef: React.MutableRefObject<number>;
@@ -18,6 +26,7 @@ interface UseHlsPlaybackOptions {
   onBufferingChange: (buffering: boolean) => void;
   onError: (err: { message: string; code?: number } | null) => void;
   onServerCachedPercentChange: (pct: number) => void;
+  onActualStartTime: (startSec: number) => void;
   onRollover: (seekSec: number) => void;
 }
 
@@ -25,8 +34,9 @@ export function useHlsPlayback({
   videoRef,
   videoId,
   selectedAudioIndex,
-  resumeTime,
+  streamSeekNonce,
   retryNonce,
+  resumeTime,
   hlsPlaylistUrl,
   fallbackStreamUrl,
   knownTotalDurationRef,
@@ -37,19 +47,38 @@ export function useHlsPlayback({
   onBufferingChange,
   onError,
   onServerCachedPercentChange,
+  onActualStartTime,
   onRollover,
 }: UseHlsPlaybackOptions) {
   const hlsRef = useRef<Hls | null>(null);
   const hlsSessionIdRef = useRef<string | null>(null);
+  // Survives effect re-runs: the heartbeat effect restarts on every rollover
+  // (resumeTime changes), so a local variable would reset the rate limit and
+  // allow a rapid session-churn loop when the server keeps failing.
+  const lastRolloverAtRef = useRef<number>(0);
+  const onActualStartTimeRef = useRef(onActualStartTime);
+  const streamTokenRef = useRef<string>('');
+
+  useEffect(() => {
+    onActualStartTimeRef.current = onActualStartTime;
+  }, [onActualStartTime]);
 
   // Attach HLS.js engine with 5-minute RAM buffer & 2-minute back buffer
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
 
+    // The playlist URL encodes the resume base we asked the server for.
+    let requestedStart = 0;
+    try {
+      const parsedUrl = new URL(hlsPlaylistUrl, window.location.origin);
+      requestedStart = parseFloat(parsedUrl.searchParams.get('startTime') || '0') || 0;
+      streamTokenRef.current = parsedUrl.searchParams.get('token') || '';
+    } catch {}
+
     const previousSessionId = hlsSessionIdRef.current;
     hlsSessionIdRef.current = null;
-    serverCachedEndRef.current = resumeTime;
+    serverCachedEndRef.current = requestedStart;
     onError(null);
     onBufferingChange(true);
 
@@ -88,6 +117,17 @@ export function useHlsPlayback({
           if (totalDur > 0) {
             onServerCachedPercentChange(Math.min(100, Math.max(0, (parsedEnd / totalDur) * 100)));
           }
+        }
+      }
+      // Server anchors the session at the true first keyframe (stream-copy
+      // seeking lands on the keyframe at-or-before the requested time). Adopt
+      // it as the client time base so progress, subtitles and resume points
+      // stay frame-accurate. Adoption never re-runs this effect.
+      const startHeader = getHeader('X-Nebula-Start-Time');
+      if (startHeader) {
+        const st = parseFloat(startHeader);
+        if (!isNaN(st) && st >= 0 && Math.abs(st - requestedStart) <= 20) {
+          onActualStartTimeRef.current(st);
         }
       }
     };
@@ -184,7 +224,8 @@ export function useHlsPlayback({
     }
 
     if (previousSessionId && previousSessionId !== hlsSessionIdRef.current) {
-      fetch(`/api/hls/stop?session=${encodeURIComponent(previousSessionId)}`, {
+      const tokenQ = streamTokenRef.current ? `&token=${encodeURIComponent(streamTokenRef.current)}` : '';
+      fetch(`/api/hls/stop?session=${encodeURIComponent(previousSessionId)}${tokenQ}`, {
         method: 'POST',
         keepalive: true,
       }).catch(() => {});
@@ -201,12 +242,11 @@ export function useHlsPlayback({
         hlsRef.current = null;
       }
     };
-  }, [videoId, selectedAudioIndex, resumeTime, retryNonce]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoId, selectedAudioIndex, streamSeekNonce, retryNonce]);
 
   // Periodic heartbeat driving the rolling 6-minute server window & auto-recovery
   useEffect(() => {
-    let lastRolloverAt = 0;
-
     const interval = setInterval(async () => {
       const sid = hlsSessionIdRef.current;
       const v = videoRef.current;
@@ -214,13 +254,14 @@ export function useHlsPlayback({
 
       const absTime = resumeTime + v.currentTime;
       try {
+        const tokenQ = streamTokenRef.current ? `&token=${encodeURIComponent(streamTokenRef.current)}` : '';
         const res = await fetch(
-          `/api/hls/status?session=${encodeURIComponent(sid)}&currentTime=${encodeURIComponent(absTime.toFixed(1))}`
+          `/api/hls/status?session=${encodeURIComponent(sid)}&currentTime=${encodeURIComponent(absTime.toFixed(1))}${tokenQ}`
         );
 
         if (res.status === 404) {
-          if (Date.now() - lastRolloverAt > 5000) {
-            lastRolloverAt = Date.now();
+          if (Date.now() - lastRolloverAtRef.current > 5000) {
+            lastRolloverAtRef.current = Date.now();
             const seekSec = Math.floor(absTime);
             pendingStreamSeekRef.current = true;
             seekTargetTimeRef.current = seekSec;
@@ -261,9 +302,9 @@ export function useHlsPlayback({
           !data.isComplete &&
           data.error &&
           bufferedAhead <= 6 &&
-          Date.now() - lastRolloverAt > 8000
+          Date.now() - lastRolloverAtRef.current > 8000
         ) {
-          lastRolloverAt = Date.now();
+          lastRolloverAtRef.current = Date.now();
           const seekSec = Math.floor(absTime);
           pendingStreamSeekRef.current = true;
           seekTargetTimeRef.current = seekSec;
@@ -282,7 +323,8 @@ export function useHlsPlayback({
       const sid = hlsSessionIdRef.current;
       if (!sid) return;
       hlsSessionIdRef.current = null;
-      const stopUrl = `/api/hls/stop?session=${encodeURIComponent(sid)}`;
+      const tokenQ = streamTokenRef.current ? `&token=${encodeURIComponent(streamTokenRef.current)}` : '';
+      const stopUrl = `/api/hls/stop?session=${encodeURIComponent(sid)}${tokenQ}`;
       if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
         navigator.sendBeacon(stopUrl);
       } else {
