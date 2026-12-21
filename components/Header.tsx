@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import MascotLogo from './MascotLogo';
 import DiscordPresenceModal from './DiscordPresenceModal';
 import { discordPresenceService } from '../services/discordPresenceService';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface HeaderProps {
   isSignedIn: boolean;
@@ -14,14 +15,6 @@ const isClientLocalhost = (): boolean => {
   const h = window.location.hostname;
   return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h.endsWith('.local');
 };
-
-const CinemaIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" {...props}>
-    <rect x="2" y="4" width="20" height="16" rx="4" />
-    <path d="M7 4v16M17 4v16M2 12h20M2 8h5M2 16h5M17 8h5M17 16h5" opacity="0.6" />
-    <circle cx="12" cy="12" r="2" fill="currentColor" fillOpacity="0.2" />
-  </svg>
-);
 
 const ShareIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -109,9 +102,12 @@ const Header: React.FC<HeaderProps> = ({ isSignedIn, onLogout, token }) => {
     : `http://${effectiveIp}:${effectivePort}`;
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(shareUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2200);
+    void copyTextToClipboard(shareUrl).then((ok) => {
+      if (ok) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2200);
+      }
+    });
   };
 
   return (

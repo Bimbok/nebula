@@ -110,14 +110,4 @@ export const PlayerIcons = {
   ),
 };
 
-export const formatTimestamp = (totalSeconds: number): string => {
-  if (isNaN(totalSeconds) || totalSeconds < 0 || !isFinite(totalSeconds)) return '00:00';
-  const s = Math.floor(totalSeconds % 60);
-  const m = Math.floor((totalSeconds / 60) % 60);
-  const h = Math.floor(totalSeconds / 3600);
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  if (h > 0) {
-    return `${pad(h)}:${pad(m)}:${pad(s)}`;
-  }
-  return `${pad(m)}:${pad(s)}`;
-};
+export { formatTimestamp } from '../../utils/mediaFormat';

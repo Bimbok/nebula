@@ -11,6 +11,7 @@ import {
   handleGoogleDrive401,
 } from './authManager';
 import { handleHlsRoutes } from './hlsManager';
+import { parseDuration, safeCacheName, buildDriveMediaUrl } from './serverUtils';
 
 function getLocalNetworkIp(): string {
   try {
@@ -48,32 +49,6 @@ if (!fs.existsSync(metaCacheDir)) {
   try {
     fs.mkdirSync(metaCacheDir, { recursive: true });
   } catch {}
-}
-
-function parseDuration(val: any): number {
-  if (!val) return 0;
-  if (typeof val === 'number') return isFinite(val) && !isNaN(val) ? val : 0;
-  if (typeof val !== 'string') return 0;
-  const trimmed = val.trim();
-  if (trimmed.includes(':')) {
-    const parts = trimmed.split(':');
-    if (parts.length === 3) {
-      return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
-    }
-    if (parts.length === 2) {
-      return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
-    }
-  }
-  const n = parseFloat(trimmed);
-  return isNaN(n) ? 0 : n;
-}
-
-// File IDs come straight from query params and are used in filesystem paths —
-// strip everything outside a safe charset so "../../" style traversal is impossible.
-function safeCacheName(raw: string): string {
-  return String(raw || '')
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 120);
 }
 
 function isValidWebVtt(contents: Buffer): boolean {
@@ -207,7 +182,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         }
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       execFile(
@@ -359,7 +334,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         } catch {}
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       res.statusCode = 200;
@@ -509,7 +484,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
         return;
       }
 
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r\n`;
 
       const captureFrame = (seekAt: string, onFail: () => void) => {
@@ -584,7 +559,7 @@ export async function handleApiRequest(req: any, res: any, next: any) {
       return;
     }
 
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const driveUrl = buildDriveMediaUrl(fileId);
 
     if (audioIndexStr !== null && audioIndexStr !== '') {
       const audioIndex = parseInt(audioIndexStr, 10) || 0;

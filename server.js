@@ -328,6 +328,33 @@ import fs2 from "node:fs";
 import path2 from "node:path";
 import crypto from "node:crypto";
 import { spawn, execFile } from "node:child_process";
+
+// serverUtils.ts
+function parseDuration(val) {
+  if (!val) return 0;
+  if (typeof val === "number") return isFinite(val) && !isNaN(val) ? val : 0;
+  if (typeof val !== "string") return 0;
+  const trimmed = val.trim();
+  if (trimmed.includes(":")) {
+    const parts = trimmed.split(":");
+    if (parts.length === 3) {
+      return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
+    }
+    if (parts.length === 2) {
+      return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
+    }
+  }
+  const n = parseFloat(trimmed);
+  return isNaN(n) ? 0 : n;
+}
+function safeCacheName(raw) {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80) || "unknown";
+}
+function buildDriveMediaUrl(fileId) {
+  return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+}
+
+// hlsManager.ts
 var HLS_CACHE_ROOT = path2.resolve(".cache", "hls");
 var META_CACHE_DIR = path2.resolve(".cache", "metadata");
 var HLS_SEGMENT_DURATION = 3;
@@ -355,31 +382,11 @@ try {
 } catch (err) {
   console.warn("[Nebula HLS] Failed to initialize HLS cache directory:", err);
 }
-function sanitizeId(raw) {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
-}
 function isSafeFilename(name) {
   return /^(init\.mp4|seg_\d{5,}\.m4s)$/.test(name);
 }
-function parseDurationValue(val) {
-  if (!val) return 0;
-  if (typeof val === "number") return isFinite(val) && !isNaN(val) ? val : 0;
-  if (typeof val !== "string") return 0;
-  const trimmed = val.trim();
-  if (trimmed.includes(":")) {
-    const parts = trimmed.split(":");
-    if (parts.length === 3) {
-      return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
-    }
-    if (parts.length === 2) {
-      return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
-    }
-  }
-  const n = parseFloat(trimmed);
-  return isNaN(n) ? 0 : n;
-}
 function readCachedMetadata(fileId, audioIndex) {
-  const safeFileId = sanitizeId(fileId);
+  const safeFileId = safeCacheName(fileId);
   const metaFile = path2.join(META_CACHE_DIR, `${safeFileId}.json`);
   if (!fs2.existsSync(metaFile)) {
     return { audioCodec: null, audioChannels: null, videoCodec: null, duration: 0 };
@@ -391,7 +398,7 @@ function readCachedMetadata(fileId, audioIndex) {
       audioCodec: track?.codec || null,
       audioChannels: typeof track?.channels === "number" ? track.channels : null,
       videoCodec: parsed.videoCodec || null,
-      duration: parseDurationValue(parsed.duration)
+      duration: parseDuration(parsed.duration)
     };
   } catch {
     return { audioCodec: null, audioChannels: null, videoCodec: null, duration: 0 };
@@ -401,7 +408,7 @@ async function probeCodecQuick(fileId, audioIndex, token) {
   const existing = readCachedMetadata(fileId, audioIndex);
   if (existing.audioCodec && existing.videoCodec && existing.duration > 0) return existing;
   return new Promise((resolve) => {
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const driveUrl = buildDriveMediaUrl(fileId);
     const headersParam = `Authorization: Bearer ${token}\r
 `;
     const args = [
@@ -426,9 +433,9 @@ async function probeCodecQuick(fileId, audioIndex, token) {
         const audioStreams = streams.filter((s) => s.codec_type === "audio");
         const audioStream = audioStreams[audioIndex];
         const videoCodec = videoStream?.codec_name || existing.videoCodec;
-        const duration = parseDurationValue(data.format?.duration) || existing.duration;
+        const duration = parseDuration(data.format?.duration) || existing.duration;
         if (videoCodec) {
-          const safeFileId = sanitizeId(fileId);
+          const safeFileId = safeCacheName(fileId);
           const metaFile = path2.join(META_CACHE_DIR, `${safeFileId}.json`);
           if (fs2.existsSync(metaFile)) {
             try {
@@ -469,7 +476,7 @@ function getAudioArgs(codec, channels) {
 }
 function probeKeyframeStart(fileId, token, target) {
   return new Promise((resolve) => {
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const driveUrl = buildDriveMediaUrl(fileId);
     const headersParam = `Authorization: Bearer ${token}\r
 `;
     const from = Math.max(0, target).toFixed(3);
@@ -502,7 +509,7 @@ function probeKeyframeStart(fileId, token, target) {
         for (const frame of frames) {
           const isKey = frame.key_frame === 1 || typeof frame.flags === "string" && frame.flags.includes("K");
           if (!isKey) continue;
-          const pts = parseDurationValue(frame.pts_time);
+          const pts = parseDuration(frame.pts_time);
           if (!isFinite(pts) || pts < 0) continue;
           if (pts === 0 && parseFloat(from) > 0) continue;
           return resolve(pts);
@@ -692,7 +699,7 @@ function spawnBatch(session, requestedStart) {
   session.batches.push(batch);
   session.isPausedAtWindowCap = false;
   session.error = null;
-  const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(session.fileId)}?alt=media`;
+  const driveUrl = buildDriveMediaUrl(session.fileId);
   const headersParam = `Authorization: Bearer ${session.token}\r
 `;
   const audioArgs = getAudioArgs(session.audioCodec, session.audioChannels);
@@ -1093,7 +1100,7 @@ async function handleHlsRoutes(req, res) {
     }
     if (!session) {
       const meta = await probeCodecQuick(fileId, audioIndex, token);
-      const safeFile = sanitizeId(fileId);
+      const safeFile = safeCacheName(fileId);
       const runId = crypto.randomBytes(4).toString("hex");
       const sessionId = `${safeFile}_a${audioIndex}_s${startTime}_${runId}`;
       const dir = path2.join(HLS_CACHE_ROOT, sessionId);
@@ -1372,26 +1379,6 @@ if (!fs3.existsSync(metaCacheDir)) {
   } catch {
   }
 }
-function parseDuration(val) {
-  if (!val) return 0;
-  if (typeof val === "number") return isFinite(val) && !isNaN(val) ? val : 0;
-  if (typeof val !== "string") return 0;
-  const trimmed = val.trim();
-  if (trimmed.includes(":")) {
-    const parts = trimmed.split(":");
-    if (parts.length === 3) {
-      return (parseFloat(parts[0]) || 0) * 3600 + (parseFloat(parts[1]) || 0) * 60 + (parseFloat(parts[2]) || 0);
-    }
-    if (parts.length === 2) {
-      return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
-    }
-  }
-  const n = parseFloat(trimmed);
-  return isNaN(n) ? 0 : n;
-}
-function safeCacheName(raw) {
-  return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
-}
 function isValidWebVtt(contents) {
   if (!contents || contents.length < 16) return false;
   const str = contents.toString("utf8", 0, Math.min(contents.length, 512));
@@ -1503,7 +1490,7 @@ async function handleApiRequest(req, res, next) {
           console.warn("[metadata cache read error]", diskErr);
         }
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       execFile2(
@@ -1643,7 +1630,7 @@ async function handleApiRequest(req, res, next) {
         } catch {
         }
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       res.statusCode = 200;
@@ -1790,7 +1777,7 @@ async function handleApiRequest(req, res, next) {
         res.end("Missing token for thumbnail generation");
         return;
       }
-      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      const driveUrl = buildDriveMediaUrl(fileId);
       const headersParam = `Authorization: Bearer ${token}\r
 `;
       const captureFrame = (seekAt, onFail) => {
@@ -1868,7 +1855,7 @@ async function handleApiRequest(req, res, next) {
       sendJson(res, 400, { error: "Missing required fileId or token" });
       return;
     }
-    const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+    const driveUrl = buildDriveMediaUrl(fileId);
     if (audioIndexStr !== null && audioIndexStr !== "") {
       const audioIndex = parseInt(audioIndexStr, 10) || 0;
       const startTime = startTimeStr ? Math.max(0, parseFloat(startTimeStr)) : 0;

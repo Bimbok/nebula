@@ -1,4 +1,5 @@
 import React from 'react';
+import SearchInput from './common/SearchInput';
 
 export interface LibraryStats {
   sizeStr: string;
@@ -44,29 +45,12 @@ const LibraryToolbar: React.FC<LibraryToolbarProps> = ({
   return (
     <div className="glass-panel p-3.5 sm:p-4 rounded-3xl space-y-3.5 border border-white/10 shadow-2xl">
       <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-lg">
-          <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-indigo-400">
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <circle cx="11" cy="11" r="7" strokeWidth="1.75" />
-              <line x1="21" y1="21" x2="16.65" y2="16.65" strokeWidth="1.75" strokeLinecap="round" />
-            </svg>
-          </span>
-          <input
-            type="text"
-            placeholder="Search movies, series, episodes..."
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            className="w-full pl-10 pr-9 py-2.5 bg-[#07090f]/90 border border-white/[0.08] focus:border-indigo-500/60 rounded-xl text-xs sm:text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 transition-all duration-200"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => onSearchChange('')}
-              className="absolute inset-y-0 right-0 pr-3 flex items-center text-gray-500 hover:text-white text-xs transition-colors"
-            >
-              ✕
-            </button>
-          )}
-        </div>
+        <SearchInput
+          value={searchQuery}
+          onChange={onSearchChange}
+          placeholder="Search movies, series, episodes..."
+          className="flex-1 max-w-lg"
+        />
 
         <div className="flex items-center justify-between sm:justify-end space-x-2 text-xs">
           <div className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/[0.035] border border-white/[0.06] text-gray-400 font-mono text-[11px]">

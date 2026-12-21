@@ -2,17 +2,15 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { GoogleDriveFile } from '../types';
 import { getWatchProgress } from '../services/watchProgressService';
 import { parseMediaTitle } from '../services/mediaTitleParser';
+import { getStoredAccessToken, buildThumbnailUrl } from '../utils/authToken';
+import { formatDurationMillis, formatFileSize } from '../utils/mediaFormat';
+import { PlayIcon } from './common/PlayIcon';
+import ResolutionBadge from './common/ResolutionBadge';
 
 interface VideoItemProps {
   video: GoogleDriveFile;
   onSelect: (video: GoogleDriveFile) => void;
 }
-
-const PlayIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" {...props}>
-    <path d="M8 5.14v14c0 .86.94 1.39 1.67.94l11-7c.72-.45.72-1.5 0-1.95l-11-7c-.73-.45-1.67.08-1.67.95z" />
-  </svg>
-);
 
 const VideoItem: React.FC<VideoItemProps> = ({ video, onSelect }) => {
   const itemRef = useRef<HTMLDivElement>(null);
@@ -22,7 +20,7 @@ const VideoItem: React.FC<VideoItemProps> = ({ video, onSelect }) => {
   const [watchProgress, setWatchProgress] = useState(() => getWatchProgress(video.id));
 
   const parsed = useMemo(() => parseMediaTitle(video.name), [video.name]);
-  const token = window.gapi?.client?.getToken?.()?.access_token || '';
+  const token = getStoredAccessToken();
 
   // Update progress if changed elsewhere
   useEffect(() => {
@@ -54,32 +52,7 @@ const VideoItem: React.FC<VideoItemProps> = ({ video, onSelect }) => {
     return () => observer.disconnect();
   }, []);
 
-  const thumbSrc = `/api/thumbnail?fileId=${video.id}&token=${encodeURIComponent(token)}${
-    video.thumbnailLink ? '&url=' + encodeURIComponent(video.thumbnailLink) : ''
-  }`;
-
-  const formatDuration = (millis: string | undefined): string | null => {
-    if (!millis) return null;
-    const totalSeconds = Math.floor(parseInt(millis, 10) / 1000);
-    const hours = Math.floor(totalSeconds / 3600);
-    const minutes = Math.floor((totalSeconds % 3600) / 60);
-    const seconds = totalSeconds % 60;
-    const pad = (n: number) => n.toString().padStart(2, '0');
-    if (hours > 0) {
-      return `${hours}:${pad(minutes)}:${pad(seconds)}`;
-    }
-    return `${minutes}:${pad(seconds)}`;
-  };
-
-  const formatFileSize = (bytes?: string) => {
-    if (!bytes) return null;
-    const num = parseInt(bytes, 10);
-    if (isNaN(num)) return null;
-    if (num > 1024 * 1024 * 1024) {
-      return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    }
-    return `${(num / (1024 * 1024)).toFixed(0)} MB`;
-  };
+  const thumbSrc = buildThumbnailUrl(video.id, token, video.thumbnailLink);
 
   const ext = (video.name.split('.').pop() || 'VID').toUpperCase().slice(0, 4);
   const height = video.videoMediaMetadata?.height;
@@ -129,25 +102,16 @@ const VideoItem: React.FC<VideoItemProps> = ({ video, onSelect }) => {
           </div>
         </div>
 
-        {/* Resolution Badge */}
-        {height && (
-          <div
-            className={`absolute top-2.5 left-2.5 backdrop-blur-md text-[10px] font-mono font-bold px-2 py-0.5 rounded-md shadow-sm border ${
-              height >= 2160
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 shadow-[0_0_10px_rgba(245,158,11,0.25)]'
-                : height >= 1080
-                ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/35 shadow-[0_0_8px_rgba(99,102,241,0.2)]'
-                : 'bg-black/60 text-gray-300 border-white/15'
-            }`}
-          >
-            {height >= 2160 ? '4K UHD' : height >= 1080 ? '1080p' : `${height}p`}
-          </div>
-        )}
+        <ResolutionBadge
+          height={height}
+          variant="overlay"
+          className="absolute top-2.5 left-2.5"
+        />
 
         {/* Duration Badge */}
         {video.videoMediaMetadata?.durationMillis && (
           <div className="absolute bottom-2.5 right-2.5 bg-black/80 backdrop-blur-md text-white text-[10px] font-mono font-medium px-2 py-0.5 rounded-md shadow-sm border border-white/10">
-            {formatDuration(video.videoMediaMetadata.durationMillis)}
+            {formatDurationMillis(video.videoMediaMetadata.durationMillis)}
           </div>
         )}
 

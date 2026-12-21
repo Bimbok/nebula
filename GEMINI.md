@@ -150,26 +150,50 @@ Google Drive API (alt=media)
 ## 7. Directory Structure
 
 ```
-├── App.tsx                     # Main layout, search capsule, infinite scroll, auth state
+├── App.tsx                     # Main layout, library stats, filtering, infinite scroll
+├── server.ts                   # Production HTTP server wrapping shared mediaProxy middleware
+├── mediaProxy.ts               # Shared /api/ streaming, metadata, subtitle & thumbnail middleware
+├── hlsManager.ts               # Adaptive fMP4 HLS engine with rolling 6-min batch window
+├── authManager.ts              # Google OAuth code exchange, refresh & token self-healing
+├── serverUtils.ts              # Shared backend helpers (parseDuration, safeCacheName, Drive URL)
 ├── components/
+│   ├── common/                 # Reusable UI primitives (EmptyState, LoadingState, PlayIcon, ResolutionBadge, SearchInput)
+│   ├── folder/                 # FolderBreadcrumbs, FolderCard
+│   ├── player/                 # PlayerHeader, PlayerControlsBar, PlayerTimeline, AudioMenu, SubtitleMenu, SpeedMenu, SubtitleOverlay, HotkeysModal, PlayerErrorOverlay, MobileCenterControls, PlayerIcons
 │   ├── ContinueWatching.tsx    # Carousel of recently watched videos with progress
-│   ├── FolderExplorer.tsx      # Google Drive interactive folder browser & breadcrumbs
+│   ├── DiscordPresenceModal.tsx # Discord Gateway Rich Presence configuration modal
+│   ├── FolderExplorer.tsx      # Google Drive interactive folder browser
 │   ├── Header.tsx              # Minimalist glass header, LAN pulse badge, TV share modal, brand mascot
+│   ├── LibraryToolbar.tsx      # Search, sort, category filters & library stats bar
 │   ├── Loader.tsx              # Glowing cinematic ring spinner
 │   ├── Login.tsx               # Nebula welcome portal, Google OAuth trigger, hero mascot
 │   ├── MascotLogo.tsx          # Animated Detective Panda mascot & official logo component
-│   ├── VideoGrid.tsx           # Responsive media grid & empty states with mascot
-│   ├── VideoItem.tsx           # 16:9 thumbnail cards with resolution chips & hover zoom
-│   └── VideoPlayer.tsx         # Cinema player: timeline scrubber, rVFC subtitle sync, track pickers
+│   ├── VideoGrid.tsx           # Responsive media grid with reusable EmptyState
+│   ├── VideoItem.tsx           # 16:9 thumbnail cards with ResolutionBadge & hover zoom
+│   ├── VideoPlayer.tsx         # Cinema player shell composing hooks and player components
+│   └── ViewModeToggle.tsx      # Library vs Folder View switcher
+├── hooks/
+│   ├── useGoogleAuth.ts        # OAuth bootstrap, token persistence, silent refresh & session restore
+│   ├── useHlsPlayback.ts       # hls.js engine, heartbeat polling & stall/rollover recovery
+│   └── useSubtitleTrack.ts     # Progressive WebVTT loader, rVFC sync & local subtitle upload
+├── utils/
+│   ├── authToken.ts            # Stored token lookup, saved session check, thumbnail URL builder
+│   ├── clipboard.ts            # Clipboard copy helper with plain-HTTP LAN fallback
+│   └── mediaFormat.ts          # Timestamp, duration, file size, remaining time & resolution helpers
+├── services/
+│   ├── discordPresenceService.ts # Discord Gateway Rich Presence client
+│   ├── googleDriveService.ts   # Drive API v3 paginated queries & folder navigation
+│   ├── mediaTitleParser.ts     # Torrent/scene filename parser
+│   ├── subtitleParser.ts       # Multi-format subtitle converter & WebVTT cue parser
+│   └── watchProgressService.ts # LocalStorage watch history persistence
 ├── public/
 │   ├── favicon.svg             # Standalone colored Detective Panda SVG favicon
+│   ├── mascot.png              # Hosted mascot PNG referenced by Discord Rich Presence
 │   └── mascot.svg              # Standalone high-res mascot SVG asset
-├── services/
-│   └── googleDriveService.ts   # Drive API v3 paginated queries with MIME filters
 ├── index.css                   # Custom range sliders, dark minimalist scrollbars, glow keyframes
-├── types.ts                    # GoogleDriveFile, AudioTrackInfo, SubtitleTrackInfo interfaces
-├── vite.config.ts              # Vite config + all /api/ backend streaming proxy handlers
-└── .cache/                     # Local disk caches (metadata, subtitles, thumbnails)
+├── types.ts                    # Shared TypeScript interfaces
+├── vite.config.ts              # Vite config mounting shared handleApiRequest middleware
+└── .cache/                     # Local disk caches (hls, metadata, subtitles, thumbnails)
 ```
 
 ---

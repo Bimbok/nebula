@@ -2,16 +2,14 @@ import React, { useState, useEffect } from 'react';
 import { GoogleDriveFile, WatchProgress } from '../types';
 import { getContinueWatchingList, removeWatchProgress } from '../services/watchProgressService';
 import { parseMediaTitle } from '../services/mediaTitleParser';
+import { getStoredAccessToken, buildThumbnailUrl } from '../utils/authToken';
+import { formatRemainingTime } from '../utils/mediaFormat';
+import { PlayIcon } from './common/PlayIcon';
+import ResolutionBadge from './common/ResolutionBadge';
 
 interface ContinueWatchingProps {
   onSelectVideo: (video: GoogleDriveFile, resumeTime?: number) => void;
 }
-
-const PlayIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
-  <svg viewBox="0 0 24 24" fill="currentColor" {...props}>
-    <path d="M8 5.14v14c0 .86.94 1.39 1.67.94l11-7c.72-.45.72-1.5 0-1.95l-11-7c-.73-.45-1.67.08-1.67.95z" />
-  </svg>
-);
 
 const ClockIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -44,19 +42,7 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onSelectVide
 
   if (items.length === 0) return null;
 
-  const token = typeof window !== 'undefined' ? window.gapi?.client?.getToken?.()?.access_token || '' : '';
-
-  const formatRemainingTime = (current: number, total: number): string => {
-    if (!total || total <= current) return '';
-    const remaining = total - current;
-    const hours = Math.floor(remaining / 3600);
-    const minutes = Math.floor((remaining % 3600) / 60);
-
-    if (hours > 0) {
-      return `${hours}h ${minutes}m left`;
-    }
-    return `${Math.max(1, minutes)}m left`;
-  };
+  const token = getStoredAccessToken();
 
   const handleResume = (item: WatchProgress) => {
     const file: GoogleDriveFile = {
@@ -95,9 +81,7 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onSelectVide
       <div className="flex space-x-4 overflow-x-auto pb-3 pt-1 no-scrollbar scroll-smooth">
         {items.map((item) => {
           const parsed = parseMediaTitle(item.name);
-          const thumbSrc = `/api/thumbnail?fileId=${item.fileId}&token=${encodeURIComponent(token)}${
-            item.thumbnailLink ? '&url=' + encodeURIComponent(item.thumbnailLink) : ''
-          }`;
+          const thumbSrc = buildThumbnailUrl(item.fileId, token, item.thumbnailLink);
 
           const remainingText = formatRemainingTime(item.currentTime, item.duration);
           const height = item.videoMediaMetadata?.height;
@@ -140,19 +124,11 @@ export const ContinueWatching: React.FC<ContinueWatchingProps> = ({ onSelectVide
                 </button>
 
                 {/* Top-Left Resolution Chip */}
-                {height && (
-                  <div
-                    className={`absolute top-2 left-2 backdrop-blur-md text-[9px] font-mono font-bold px-1.5 py-0.5 rounded shadow-sm border ${
-                      height >= 2160
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                        : height >= 1080
-                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/35'
-                        : 'bg-black/60 text-gray-300 border-white/15'
-                    }`}
-                  >
-                    {height >= 2160 ? '4K UHD' : height >= 1080 ? '1080p' : `${height}p`}
-                  </div>
-                )}
+                <ResolutionBadge
+                  height={height}
+                  variant="overlay"
+                  className="absolute top-2 left-2 !text-[9px] !px-1.5 !rounded"
+                />
 
                 {/* Bottom-Right Remaining Time Badge */}
                 {remainingText && (
