@@ -48,8 +48,7 @@ const ViewModeToggle: React.FC<ViewModeToggleProps> = ({ viewMode, videoCount, o
       </button>
     </div>
 
-    <div className="hidden sm:flex items-center space-x-2 text-xs font-mono text-gray-400">
-      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+    <div className="hidden sm:flex items-center text-xs font-mono text-gray-400">
       <span>{viewMode === 'folders' ? 'Google Drive Directory' : 'Smart Library'}</span>
     </div>
   </div>

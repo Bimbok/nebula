@@ -1272,11 +1272,13 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({ video, onClose, initialSeekTi
           )}
 
           {isBuffering && !playbackError && (
-            <div className="absolute inset-0 z-35 flex flex-col items-center justify-center bg-black/70 pointer-events-none backdrop-blur-xs">
-              <Loader size="lg" />
-              <p className="text-xs font-medium text-gray-200 mt-4 tracking-wide font-mono">
-                Streaming from Google Drive...
-              </p>
+            <div className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none">
+              <div className="flex flex-col items-center justify-center gap-3 px-6 py-4 rounded-2xl bg-black/55 backdrop-blur-md border border-white/10 shadow-2xl">
+                <Loader size="lg" />
+                <p className="text-xs font-medium text-gray-200 tracking-wide font-mono whitespace-nowrap">
+                  Streaming from Google Drive...
+                </p>
+              </div>
             </div>
           )}
 

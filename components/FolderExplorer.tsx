@@ -23,12 +23,6 @@ const Icons = {
       <path d="M2 10h20" />
     </svg>
   ),
-  Drive: (props: React.SVGProps<SVGSVGElement>) => (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M12 2L2 19.5h20L12 2Z" />
-      <path d="M6.5 14h11" />
-    </svg>
-  ),
   ArrowUp: (props: React.SVGProps<SVGSVGElement>) => (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
       <path d="M12 19V5M5 12l7-7 7 7" />
@@ -286,9 +280,7 @@ const FolderExplorer: React.FC<FolderExplorerProps> = ({
                         : 'text-gray-400 hover:text-white hover:bg-white/[0.05]'
                     }`}
                   >
-                    {isCrumbRoot ? (
-                      <Icons.Drive className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    ) : (
+                    {!isCrumbRoot && (
                       <Icons.FolderOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                     )}
                     <span className="truncate max-w-[140px] sm:max-w-[200px]">{crumb.name}</span>
